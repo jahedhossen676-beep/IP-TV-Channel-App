@@ -11,6 +11,7 @@ permissions:
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,30 +24,125 @@ jobs:
           cache: gradle
 
       - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Restore project debug keystore
+        shell: bash
         run: |
-          if [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
+          set -euo pipefail
+
+          # Reuse runner's preinstalled Android SDK instead of deprecated setup-android@v3
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          mkdir -p "$SDK_ROOT"
+          echo "Using ANDROID_SDK_ROOT=$SDK_ROOT"
+
+          # Ensure modern Android SDK Command-line Tools (sdkmanager) are available
+          SDKMANAGER=""
+          if [ -x "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" ]; then
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          else
+            FOUND=$(find "$SDK_ROOT/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | head -n 1 || true)
+            if [ -n "$FOUND" ] && [ -x "$FOUND" ]; then
+              SDKMANAGER="$FOUND"
+            fi
           fi
 
-      - name: Ensure gradlew is executable
-        run: chmod +x gradlew
+          if [ -z "$SDKMANAGER" ]; then
+            echo "Command-line tools not found; downloading official Android cmdline-tools..."
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            TMP_ZIP="/tmp/commandlinetools-linux.zip"
+            CMDLINE_URL=$(curl -fsSL https://developer.android.com/studio | grep -oE 'https://dl\.google\.com/android/repository/commandlinetools-linux-[0-9]+_latest\.zip' | head -n 1)
+            if [ -z "$CMDLINE_URL" ]; then
+              echo "ERROR: Could not resolve official Android cmdline-tools download URL."
+              exit 1
+            fi
+            curl -fsSL "$CMDLINE_URL" -o "$TMP_ZIP"
+            rm -rf /tmp/cmdline-unpack "$SDK_ROOT/cmdline-tools/latest"
+            mkdir -p /tmp/cmdline-unpack
+            unzip -q "$TMP_ZIP" -d /tmp/cmdline-unpack
+            mv /tmp/cmdline-unpack/cmdline-tools "$SDK_ROOT/cmdline-tools/latest"
+            rm -rf "$TMP_ZIP" /tmp/cmdline-unpack
+            SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+          fi
+
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "$SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+
+          echo "Using sdkmanager: $SDKMANAGER"
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" --version
+
+          # Accept all SDK licenses safely (avoid SIGPIPE failing pipefail)
+          set +o pipefail
+          yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses > /dev/null
+          set -o pipefail
+
+          # Install required platform-tools, build-tools, and API 37 platform matching app/build.gradle.kts
+          echo "Installing platform-tools and build-tools;37.0.0..."
+          "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platform-tools" "build-tools;37.0.0"
+
+          if "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37.0"; then
+            echo "Installed platforms;android-37.0"
+          else
+            echo "platforms;android-37.0 unavailable; trying platforms;android-37..."
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" "platforms;android-37"
+          fi
+
+          echo "Installed Android SDK summary:"
+          ls -1 "$SDK_ROOT/platforms" "$SDK_ROOT/build-tools"
+
+      - name: Verify Java & Gradle environment
+        shell: bash
+        run: |
+          java -version
+          chmod +x gradlew
+          ./gradlew --version --no-daemon
+
+      - name: Restore project debug keystore
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f debug.keystore.base64 ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+            test -s debug.keystore
+            echo "Restored debug.keystore from debug.keystore.base64"
+          else
+            echo "WARNING: debug.keystore.base64 not found; generating a temporary debug keystore"
+            keytool -genkeypair -v \
+              -keystore debug.keystore \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --no-daemon --console=plain
+        shell: bash
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
 
       - name: Extract version info and SHA-256
         id: meta
+        shell: bash
         run: |
+          set -euo pipefail
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           META_PATH="app/build/outputs/apk/debug/output-metadata.json"
+          SHA_FILE="app/build/outputs/apk/debug/app-debug.apk.sha256"
+
+          test -s "$APK_PATH"
+          test -s "$META_PATH"
+
           VER_NAME=$(python3 -c "import json; print(json.load(open('$META_PATH'))['elements'][0]['versionName'])")
           VER_CODE=$(python3 -c "import json; print(json.load(open('$META_PATH'))['elements'][0]['versionCode'])")
           SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
           SIZE=$(ls -lh "$APK_PATH" | awk '{print $5}')
           TAG="v${VER_NAME}-b${VER_CODE}"
+
+          echo "$SHA256  app-debug.apk" > "$SHA_FILE"
+
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
@@ -58,15 +154,18 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
+          if-no-files-found: error
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/output-metadata.json
+            app/build/outputs/apk/debug/app-debug.apk.sha256
 
       - name: Publish GitHub Release with direct HTTPS APK link
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: "IP TV Channel v${{ steps.meta.outputs.version_name }} (build ${{ steps.meta.outputs.version_code }})"
+          make_latest: 'true'
           body: |
             **Debug APK Ready for Direct Download & In-App Auto Update**
 
@@ -78,3 +177,4 @@ jobs:
           files: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/output-metadata.json
+            app/build/outputs/apk/debug/app-debug.apk.sha256

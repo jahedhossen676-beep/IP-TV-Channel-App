@@ -37,4 +37,5 @@
     <string name="profile_edit_profile">Edit Profile</string>
     <string name="profile_sign_out_confirm_title">Sign Out?</string>
     <string name="profile_sign_out_confirm_body">You will be signed out of this account on this device. You can sign back in anytime with Google.</string>
+    <string name="firebase_default_web_client_id" translatable="false">661379237116-cjjb5tu28truor0d5dvietdoaomh42vf.apps.googleusercontent.com</string>
 </resources>

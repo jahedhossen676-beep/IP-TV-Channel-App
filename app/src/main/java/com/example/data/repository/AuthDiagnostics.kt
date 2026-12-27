@@ -90,14 +90,33 @@ object AuthDiagnostics {
             product.contains("vbox86p")
     }
 
+    /**
+     * Resolves Firebase's real Web OAuth Client ID (client_type 3).
+     * Prefers the Google Services plugin-generated `default_web_client_id` when
+     * `google-services.json` is present, and falls back to `firebase_default_web_client_id`
+     * so CI/GitHub builds compile cleanly even when `google-services.json` is absent.
+     */
+    fun resolveWebClientId(context: Context): String? {
+        val generatedResId = context.resources.getIdentifier(
+            "default_web_client_id",
+            "string",
+            context.packageName
+        )
+        if (generatedResId != 0) {
+            val fromPlugin = runCatching { context.getString(generatedResId).trim() }.getOrNull()
+            if (!fromPlugin.isNullOrBlank()) return fromPlugin
+        }
+        return runCatching {
+            context.getString(R.string.firebase_default_web_client_id)
+                .trim()
+                .takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
     fun inspect(context: Context): AuthDiagnosticReport {
         val playStatus = playServicesStatusLabel(context)
         val playOk = isPlayServicesAvailable(context)
-        val webClientConfigured = try {
-            context.getString(R.string.default_web_client_id).isNotBlank()
-        } catch (_: Exception) {
-            false
-        }
+        val webClientConfigured = !resolveWebClientId(context).isNullOrBlank()
         val (sha1, sha256) = readSigningFingerprints(context)
         return AuthDiagnosticReport(
             packageName = context.packageName,

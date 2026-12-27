@@ -106,9 +106,7 @@ fun attemptAutoSignIn(
         onUnauthenticated()
         return
     }
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    val clientId = AuthDiagnostics.resolveWebClientId(context) ?: run {
         AuthDiagnostics.recordEvent("default_web_client_id missing")
         onUnauthenticated()
         return
@@ -206,9 +204,7 @@ fun onGoogleSignInClicked(
         return
     }
 
-    val clientId = try {
-        context.getString(R.string.default_web_client_id)
-    } catch (_: Exception) {
+    val clientId = AuthDiagnostics.resolveWebClientId(context) ?: run {
         AuthDiagnostics.recordEvent("default_web_client_id missing")
         if (fallbackToWebOAuth) {
             onGoogleWebSignInClicked(

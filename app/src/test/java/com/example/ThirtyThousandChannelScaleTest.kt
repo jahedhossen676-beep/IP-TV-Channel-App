@@ -1,0 +1,216 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.local.ChannelCatalogDatabase
+import com.example.data.local.LocalChannelCatalogRepository
+import com.example.data.model.Channel
+import com.example.data.model.ChannelStatus
+import com.example.data.repository.ChannelExplorerFilter
+import com.example.data.repository.ChannelPageResult
+import com.example.data.seed.BundledCatalogAssetLoader
+import com.example.data.seed.CatalogSeeder
+import com.example.ui.viewmodel.ChannelExplorerController
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ThirtyThousandChannelScaleTest {
+
+    @Test
+    fun `combined bundled assets deliver 30000 plus unique records with zero fake statuses and intact 10402 live catalog`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val liveOnly = BundledCatalogAssetLoader.loadGlobalCatalog(context, maxTotal = Int.MAX_VALUE)
+            assertEquals("Existing live TSV must keep exact 10,402 records", 10_402, liveOnly.size)
+
+            val full = BundledCatalogAssetLoader.loadFullCombinedCatalog(context)
+            assertTrue("Expected 30,000+ combined channels, got ${full.size}", full.size >= 30_000)
+
+            val ids = full.map { it.id }.toSet()
+            assertEquals("All combined channel IDs must be unique", full.size, ids.size)
+            assertFalse("Forbidden alias must remain excluded", "iptv_BTVChittagong_bd" in ids)
+
+            val allPending = full.filter { it.status == ChannelStatus.PENDING_STREAM.value }
+            assertTrue(
+                "Pending-stream entries must never be falsely marked live-playable or verified",
+                allPending.all { !it.isLivePlayable && !it.streamVerified }
+            )
+            val metadataOnly = full.filter { it.source == "iptv_org_directory" && it.status == ChannelStatus.PENDING_STREAM.value }
+            assertTrue("Expansion directory entries should exist cleanly", metadataOnly.size >= 15_000)
+            assertTrue(
+                "Metadata-only directory entries must never be falsely marked Working or live-playable",
+                metadataOnly.all { !it.isLivePlayable && !it.streamVerified && it.healthStatus == "metadata_only" }
+            )
+
+            val countriesCovered = full.map { it.countryCode.uppercase() }.filter { it.isNotBlank() }.toSet()
+            assertTrue("Expected >= 200 countries across 30k catalog, got ${countriesCovered.size}", countriesCovered.size >= 200)
+            assertNotNull("Starter curated BD National must be preserved", full.firstOrNull { it.id == "iptv_BTVNational_bd" })
+        }
+
+    @Test
+    fun `room sqlite repository seeds 30000 plus records computes aggregates paginates cleanly and preserves verified rows`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = ChannelCatalogDatabase.createInMemory(context)
+            try {
+                val repo = LocalChannelCatalogRepository(db.channelDao())
+                val report = repo.ensureBundledCatalogSeeded(context)
+                assertTrue("Expected >= 30,000 seeded channels, got ${repo.countAll()}", repo.countAll() >= 30_000L)
+                assertTrue("Import report should reflect new rows, got ${report.imported}", report.imported >= 30_000)
+
+                val stats = repo.statsFlow.first { it.totalChannels >= 30_000L }
+                assertTrue("Total channels must be >= 30,000", stats.totalChannels >= 30_000L)
+                assertTrue("Available playable count must exceed 10,000", stats.availablePlayableChannels >= 10_000L)
+                assertTrue("Metadata-only directory count must exceed 15,000", stats.metadataOnlyChannels >= 15_000L)
+                assertTrue("Countries with channels should exceed 200", stats.countriesWithChannelsCount >= 200)
+                assertTrue("BD total count should be tracked accurately", stats.bdTotalCount >= 20)
+
+                // Verify SQL LIMIT/OFFSET pagination across pages with zero duplicates
+                val page1 = repo.searchPaged(ChannelExplorerFilter(), offset = 0, pageSize = 60)
+                val page2 = repo.searchPaged(ChannelExplorerFilter(), offset = page1.localOffsetCursor, pageSize = 60)
+                assertEquals(60, page1.items.size)
+                assertEquals(60, page2.items.size)
+                assertTrue("Global page1 must indicate more pages", page1.hasMore)
+                assertTrue("Total matching must exceed 30,000", (page1.totalMatchingLocal ?: 0) >= 30_000)
+                val p1Ids = page1.items.map { it.id }.toSet()
+                assertTrue("Page 2 must not overlap Page 1", page2.items.none { it.id in p1Ids })
+
+                // Country + Category filter choices via SQL DISTINCT queries
+                val (bdCats, _) = repo.getCountryFilterChoices("BD")
+                assertTrue("BD distinct categories should be non-empty", bdCats.isNotEmpty())
+                val usPage = repo.searchPaged(ChannelExplorerFilter(countryCode = "US"), offset = 0, pageSize = 60)
+                assertTrue("US should have 1,000+ channels in 30k DB, got ${usPage.totalMatchingLocal}", (usPage.totalMatchingLocal ?: 0) >= 1000)
+
+                // Preserve manual/verified existing channels on duplicate re-import
+                val protectedManual = Channel(
+                    id = "manual_test_verified_1",
+                    name = "Manual Protected TV",
+                    countryCode = "BD",
+                    countryName = "Bangladesh",
+                    category = "News TV",
+                    streamUrl = "https://example.com/manual.m3u8",
+                    status = ChannelStatus.ACTIVE.value,
+                    healthStatus = "healthy",
+                    streamVerified = true,
+                    source = "manual"
+                )
+                repo.saveChannel(protectedManual)
+                val overwriteAttempt = protectedManual.copy(
+                    streamUrl = "",
+                    status = ChannelStatus.PENDING_STREAM.value,
+                    streamVerified = false,
+                    source = "import"
+                )
+                val dupReport = repo.upsertChannelsLosslessly(
+                    incoming = listOf(overwriteAttempt),
+                    skipDuplicates = true,
+                    preserveExistingRecords = true
+                )
+                assertEquals(1, dupReport.skippedExisting)
+                val reloaded = repo.findById("manual_test_verified_1")
+                assertTrue("Verified manual channel must remain preserved", reloaded?.streamVerified == true)
+            } finally {
+                db.close()
+            }
+        }
+
+    @Test
+    fun `room sqlite compressed backup snapshot restores cleanly and detects duplicates`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = ChannelCatalogDatabase.createInMemory(context)
+            try {
+                val repo = LocalChannelCatalogRepository(db.channelDao())
+                val sampleA = CatalogSeeder.starterVerifiedChannels.first()
+                val sampleB = sampleA.copy(id = "dup_copy_${sampleA.id}", streamUrl = "https://example.com/alt_dup.m3u8")
+                repo.saveChannel(sampleA)
+                repo.saveChannel(sampleB)
+
+                val dupGroups = repo.findDuplicateGroups()
+                assertTrue("SQLite GROUP BY should detect duplicate identity group", dupGroups.isNotEmpty())
+
+                val backup = repo.createBackupSnapshot("Unit test backup")
+                assertEquals(2, backup.channelCount)
+                repo.deleteByIds(listOf(sampleB.id))
+                assertEquals(1L, repo.countAll())
+
+                val restoreReport = repo.restoreBackupSnapshot(backup.backupId)
+                assertEquals(1, restoreReport.imported)
+                assertEquals(2L, repo.countAll())
+            } finally {
+                db.close()
+            }
+        }
+
+    @Test
+    fun `explorer controller continues past capped 1703 remote firestore page into 30000 plus room catalog without duplicates`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = ChannelCatalogDatabase.createInMemory(context)
+            try {
+                val repo = LocalChannelCatalogRepository(db.channelDao())
+                repo.ensureBundledCatalogSeeded(context)
+
+                val totalInRepo = repo.countAll()
+                val fakeRemoteSubset = repo.searchPaged(ChannelExplorerFilter(), offset = 0, pageSize = 25).items
+                var remoteCallCount = 0
+                val controller = ChannelExplorerController(
+                    scope = this,
+                    remoteSearch = { _, _, _ ->
+                        remoteCallCount++
+                        Result.success(
+                            ChannelPageResult(
+                                items = fakeRemoteSubset,
+                                lastCursor = null,
+                                hasMore = false, // Firestore reached its 1,703 ceiling!
+                                fromServer = true
+                            )
+                        )
+                    },
+                    remoteGlobalMetrics = null,
+                    remoteCountryStats = null,
+                    localBaselineProvider = { CatalogSeeder.starterAllDirectoryChannels },
+                    localPagedSearch = { filter, offset, pageSize, excludeIds ->
+                        repo.searchPaged(filter, offset, pageSize, excludeIds)
+                    },
+                    localTotalProvider = { totalInRepo },
+                    localCountryStatsProvider = { cc -> repo.getCountryChannelStats(cc) }
+                )
+
+                controller.updateGlobalFilter(ChannelExplorerFilter(), pageSize = 50L)
+                val afterRemoteExhausted = withTimeout(10_000L) {
+                    controller.globalExplorerState.first {
+                        !it.isLoadingInitial && !it.isRefreshing && it.items.isNotEmpty()
+                    }
+                }
+                assertEquals(1, remoteCallCount)
+                assertTrue("Global Explorer must report >= 30,000 total records, got ${afterRemoteExhausted.totalServerRecords}", afterRemoteExhausted.totalServerRecords >= 30_000L)
+                assertTrue("After Firestore ceiling, Room SQLite continuation must keep hasMore = true", afterRemoteExhausted.hasMore)
+                assertTrue("remoteExhausted should flag transition to Room SQLite", afterRemoteExhausted.remoteExhausted)
+
+                val beforeNextCount = afterRemoteExhausted.items.size
+                controller.loadNextGlobalPage()
+                val afterNextPage = withTimeout(10_000L) {
+                    controller.globalExplorerState.first {
+                        !it.isLoadingMore && it.items.size > beforeNextCount
+                    }
+                }
+                assertEquals("Remote Firestore must not be called again once exhausted", 1, remoteCallCount)
+                assertTrue("Page 2 from Room SQLite should append more items", afterNextPage.items.size > fakeRemoteSubset.size)
+                assertEquals("No duplicate channel IDs allowed across remote->SQLite handoff", afterNextPage.items.size, afterNextPage.items.map { it.id }.toSet().size)
+            } finally {
+                db.close()
+            }
+        }
+}

@@ -1,0 +1,550 @@
+{
+  "entities": {
+    "Channel": {
+      "title": "Channel",
+      "description": "Global TV channel entry in the worldwide directory, supporting verified live streams and stream-pending directory entries",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "description": "Display name of the TV channel" },
+        "logoUrl": { "type": "string", "description": "Channel logo image URL or compact encoded icon" },
+        "countryCode": { "type": "string", "description": "ISO-2 country code such as BD, IN, US" },
+        "countryName": { "type": "string", "description": "Country name" },
+        "countryFlag": { "type": "string", "description": "Country flag emoji" },
+        "category": { "type": "string", "description": "One of the 21 TV channel categories" },
+        "language": { "type": "string", "description": "Primary broadcast language" },
+        "networkType": { "type": "string", "description": "National, International, Local, Regional, Private, Government, or Public" },
+        "description": { "type": "string", "description": "Optional broadcast description or metadata summary" },
+        "officialWebsite": { "type": "string", "description": "Official broadcaster website URL" },
+        "streamUrl": { "type": "string", "description": "Authorized live streaming URL (required when status is active)" },
+        "streamFormat": {
+          "type": "string",
+          "enum": ["HLS", "DASH", "MP4", "RTSP", "YOUTUBE", "OTHER"]
+        },
+        "playbackMethod": {
+          "type": "string",
+          "enum": ["DIRECT_HLS", "YOUTUBE_EMBED", "OFFICIAL_PORTAL"]
+        },
+        "youtubeChannelId": { "type": "string" },
+        "youtubeVideoId": { "type": "string" },
+        "status": {
+          "type": "string",
+          "enum": ["active", "pending_stream", "broken", "auth_required", "invalid_url", "disabled"]
+        },
+        "healthStatus": {
+          "type": "string",
+          "enum": [
+            "unknown", "healthy", "broken", "http_404", "http_403", "auth_required", "invalid_url",
+            "metadata_only", "region_restricted", "vod_offline", "embed_disabled", "unsupported_format", "decoder_error"
+          ]
+        },
+        "healthError": { "type": "string" },
+        "isPermanentError": { "type": "boolean" },
+        "lastCheckedAt": { "type": "string", "format": "date-time" },
+        "lastCheckedMs": { "type": "integer" },
+        "lastSuccessfulPlaybackMs": { "type": "integer" },
+        "source": { "type": "string", "description": "manual, starter, iptv_org, m3u, csv, or json" },
+        "nameLower": { "type": "string", "description": "Normalized lowercase name for indexed cursor prefix search" },
+        "duplicateKey": { "type": "string", "description": "Deterministic indexed key for O(1) duplicate detection" },
+        "streamVerified": { "type": "boolean", "description": "True only when an authorized HTTP/HTTPS stream is verified" },
+        "accessType": { "type": "string", "description": "Free, Paid, or Authorization Required" },
+        "playbackType": { "type": "string", "description": "Verified Working, Pending Verification, Metadata Only, etc." },
+        "featured": { "type": "boolean" },
+        "popular": { "type": "boolean" },
+        "trending": { "type": "boolean" },
+        "viewCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp" },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp" }
+      },
+      "required": [
+        "name",
+        "logoUrl",
+        "countryCode",
+        "countryName",
+        "category",
+        "language",
+        "streamUrl",
+        "streamFormat",
+        "status",
+        "featured",
+        "popular",
+        "trending",
+        "viewCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Country": {
+      "title": "Country",
+      "description": "Global country directory entry covering all sovereign states and territories",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string" },
+        "name": { "type": "string" },
+        "nativeName": { "type": "string" },
+        "flagEmoji": { "type": "string" },
+        "region": { "type": "string" },
+        "popular": { "type": "boolean" },
+        "specialSection": { "type": "boolean" },
+        "status": { "type": "string", "enum": ["active", "disabled"] },
+        "displayOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "code",
+        "name",
+        "nativeName",
+        "flagEmoji",
+        "region",
+        "popular",
+        "specialSection",
+        "status",
+        "displayOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "TV channel category definition (22 global channel types including Drama TV)",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "bengaliName": { "type": "string" },
+        "iconKey": { "type": "string" },
+        "accentHex": { "type": "string" },
+        "status": { "type": "string", "enum": ["active", "disabled"] },
+        "displayOrder": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "name",
+        "bengaliName",
+        "iconKey",
+        "accentHex",
+        "status",
+        "displayOrder",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated user profile and personal settings",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "email": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "preferredLanguage": { "type": "string", "enum": ["en", "bn"] },
+        "darkMode": { "type": "boolean" },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "displayName",
+        "email",
+        "photoUrl",
+        "preferredLanguage",
+        "darkMode",
+        "role",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "FavoriteChannel": {
+      "title": "FavoriteChannel",
+      "description": "User bookmarked favorite TV channel",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string" },
+        "channelName": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "countryCode": { "type": "string" },
+        "countryName": { "type": "string" },
+        "category": { "type": "string" },
+        "language": { "type": "string" },
+        "streamUrl": { "type": "string" },
+        "streamFormat": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "channelId",
+        "channelName",
+        "logoUrl",
+        "countryCode",
+        "countryName",
+        "category",
+        "language",
+        "streamUrl",
+        "streamFormat",
+        "createdAt"
+      ]
+    },
+    "WatchHistoryEntry": {
+      "title": "WatchHistoryEntry",
+      "description": "User watch history and continue watching entry",
+      "type": "object",
+      "properties": {
+        "channelId": { "type": "string" },
+        "channelName": { "type": "string" },
+        "logoUrl": { "type": "string" },
+        "countryCode": { "type": "string" },
+        "countryName": { "type": "string" },
+        "category": { "type": "string" },
+        "language": { "type": "string" },
+        "streamUrl": { "type": "string" },
+        "streamFormat": { "type": "string" },
+        "watchCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "channelId",
+        "channelName",
+        "logoUrl",
+        "countryCode",
+        "countryName",
+        "category",
+        "language",
+        "streamUrl",
+        "streamFormat",
+        "watchCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AdminRecord": {
+      "title": "AdminRecord",
+      "description": "Authorized administrator registry document",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "grantedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "grantedBy", "createdAt"]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Immutable user and admin activity audit event for the admin monitoring console",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "userRole": { "type": "string", "enum": ["user", "admin"] },
+        "actionType": {
+          "type": "string",
+          "enum": [
+            "LOGIN", "WATCH_CHANNEL", "FAVORITE_ADD", "FAVORITE_REMOVE",
+            "PROFILE_UPDATE", "HISTORY_CLEAR",
+            "ADMIN_CHANNEL_SAVE", "ADMIN_CHANNEL_TOGGLE", "ADMIN_CHANNEL_DELETE",
+            "ADMIN_CATEGORY_SAVE", "ADMIN_CATEGORY_DELETE",
+            "ADMIN_COUNTRY_SAVE", "ADMIN_COUNTRY_DELETE",
+            "ADMIN_USER_ROLE", "ADMIN_USER_STATUS",
+            "ADMIN_SYNC", "ADMIN_HEALTH_CHECK"
+          ]
+        },
+        "targetName": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "userId",
+        "userEmail",
+        "userName",
+        "userRole",
+        "actionType",
+        "targetName",
+        "details",
+        "createdAt"
+      ]
+    },
+    "AppUpdateConfig": {
+      "title": "AppUpdateConfig",
+      "description": "Public non-sensitive version metadata for in-place app update prompts",
+      "type": "object",
+      "properties": {
+        "latestVersionCode": { "type": "integer" },
+        "latestVersionName": { "type": "string" },
+        "updateTitle": { "type": "string" },
+        "releaseNotes": { "type": "string" },
+        "updateUrl": { "type": "string" },
+        "forceUpdate": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "latestVersionCode",
+        "latestVersionName",
+        "updateTitle",
+        "releaseNotes",
+        "updateUrl",
+        "forceUpdate",
+        "updatedAt"
+      ]
+    },
+    "AppLiveSyncConfig": {
+      "title": "AppLiveSyncConfig",
+      "description": "Real-time update broadcast signal pushed by Admin to sync all connected devices",
+      "type": "object",
+      "properties": {
+        "syncVersion": { "type": "integer" },
+        "versionLabel": { "type": "string" },
+        "message": { "type": "string" },
+        "updatedBy": { "type": "string" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["syncVersion", "versionLabel", "message", "updatedBy", "updatedAt"]
+    },
+    "BlockedEmailRecord": {
+      "title": "BlockedEmailRecord",
+      "description": "Persistent Admin Gmail block list entry; blocks app access until Admin unblocks",
+      "type": "object",
+      "properties": {
+        "emailLower": { "type": "string" },
+        "reason": { "type": "string" },
+        "blockedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["emailLower", "reason", "blockedBy", "createdAt"]
+    },
+    "MediaItem": {
+      "title": "MediaItem",
+      "description": "Authorized VOD Movie, TV Series, or Cartoon entry managed by admins",
+      "type": "object",
+      "properties": {
+        "contentId": { "type": "string" },
+        "originalTitle": { "type": "string" },
+        "displayTitle": { "type": "string" },
+        "titleLower": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "cartoon"] },
+        "mediaForm": { "type": "string", "enum": ["standalone", "episodic"] },
+        "subCategory": { "type": "string" },
+        "country": { "type": "string" },
+        "language": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "genre": { "type": "string" },
+        "durationMinutes": { "type": "integer" },
+        "posterUrl": { "type": "string" },
+        "backdropUrl": { "type": "string" },
+        "description": { "type": "string" },
+        "cast": { "type": "array", "items": { "type": "string" } },
+        "director": { "type": "string" },
+        "seasonsCount": { "type": "integer" },
+        "episodesCount": { "type": "integer" },
+        "availabilityStatus": {
+          "type": "string",
+          "enum": ["available", "source_missing", "temporarily_unavailable", "not_yet_verified"]
+        },
+        "reviewStatus": { "type": "string", "enum": ["approved", "needs_review", "draft", "archived"] },
+        "archived": { "type": "boolean" },
+        "duplicateKey": { "type": "string" },
+        "authorizedPlaybackSource": { "type": "string" },
+        "metadataSource": { "type": "string" },
+        "featured": { "type": "boolean" },
+        "popular": { "type": "boolean" },
+        "trending": { "type": "boolean" },
+        "viewCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "contentId", "originalTitle", "displayTitle", "titleLower", "contentType",
+        "mediaForm", "subCategory", "country", "language", "releaseYear", "genre",
+        "durationMinutes", "posterUrl", "backdropUrl", "description", "cast",
+        "director", "seasonsCount", "episodesCount", "availabilityStatus",
+        "reviewStatus", "archived", "duplicateKey", "authorizedPlaybackSource",
+        "metadataSource", "featured", "popular", "trending", "viewCount",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "MediaSeason": {
+      "title": "MediaSeason",
+      "description": "Season belonging to an episodic Series or Cartoon",
+      "type": "object",
+      "properties": {
+        "seriesContentId": { "type": "string" },
+        "seasonNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "episodeCount": { "type": "integer" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "seriesContentId", "seasonNumber", "title", "description",
+        "posterUrl", "episodeCount", "createdAt", "updatedAt"
+      ]
+    },
+    "MediaEpisode": {
+      "title": "MediaEpisode",
+      "description": "Individual episode belonging to a Season",
+      "type": "object",
+      "properties": {
+        "seriesContentId": { "type": "string" },
+        "seasonId": { "type": "string" },
+        "seasonNumber": { "type": "integer" },
+        "episodeNumber": { "type": "integer" },
+        "episodeTitle": { "type": "string" },
+        "thumbnailUrl": { "type": "string" },
+        "durationMinutes": { "type": "integer" },
+        "description": { "type": "string" },
+        "playbackUrl": { "type": "string" },
+        "availabilityStatus": {
+          "type": "string",
+          "enum": ["available", "source_missing", "temporarily_unavailable", "not_yet_verified"]
+        },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "seriesContentId", "seasonId", "seasonNumber", "episodeNumber",
+        "episodeTitle", "thumbnailUrl", "durationMinutes", "description",
+        "playbackUrl", "availabilityStatus", "createdAt", "updatedAt"
+      ]
+    },
+    "MediaWatchlistItem": {
+      "title": "MediaWatchlistItem",
+      "description": "User personal watchlist entry for Movies, Series, or Cartoons",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "cartoon"] },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "country": { "type": "string" },
+        "language": { "type": "string" },
+        "genre": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "availabilityStatus": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "mediaId", "contentType", "title", "posterUrl", "country",
+        "language", "genre", "releaseYear", "availabilityStatus", "createdAt"
+      ]
+    },
+    "PlaybackProgress": {
+      "title": "PlaybackProgress",
+      "description": "User VOD playback resume progress for Movies, Series episodes, or Cartoons",
+      "type": "object",
+      "properties": {
+        "progressId": { "type": "string" },
+        "mediaId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "cartoon"] },
+        "episodeId": { "type": "string" },
+        "seasonNumber": { "type": "integer" },
+        "episodeNumber": { "type": "integer" },
+        "title": { "type": "string" },
+        "episodeTitle": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "playbackUrl": { "type": "string" },
+        "positionMs": { "type": "integer" },
+        "durationMs": { "type": "integer" },
+        "completed": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "progressId", "mediaId", "contentType", "episodeId", "seasonNumber",
+        "episodeNumber", "title", "episodeTitle", "posterUrl", "playbackUrl",
+        "positionMs", "durationMs", "completed", "updatedAt"
+      ]
+    },
+    "RecentlyViewedMedia": {
+      "title": "RecentlyViewedMedia",
+      "description": "Recently viewed VOD detail entry separate from playback history",
+      "type": "object",
+      "properties": {
+        "mediaId": { "type": "string" },
+        "contentType": { "type": "string", "enum": ["movie", "series", "cartoon"] },
+        "title": { "type": "string" },
+        "posterUrl": { "type": "string" },
+        "country": { "type": "string" },
+        "language": { "type": "string" },
+        "genre": { "type": "string" },
+        "releaseYear": { "type": "integer" },
+        "viewedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "mediaId", "contentType", "title", "posterUrl", "country",
+        "language", "genre", "releaseYear", "viewedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/channels/{channelId}": {
+      "schema": { "$ref": "#/entities/Channel" },
+      "description": "Global live TV and directory channels"
+    },
+    "/countries/{countryId}": {
+      "schema": { "$ref": "#/entities/Country" },
+      "description": "Global country directory"
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "21 TV channel categories"
+    },
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "User profile and settings isolated by userId"
+    },
+    "/users/{userId}/favorites/{channelId}": {
+      "schema": { "$ref": "#/entities/FavoriteChannel" },
+      "description": "User favorite channels subcollection"
+    },
+    "/users/{userId}/watchHistory/{channelId}": {
+      "schema": { "$ref": "#/entities/WatchHistoryEntry" },
+      "description": "User recently watched and watch history subcollection"
+    },
+    "/admins/{adminUid}": {
+      "schema": { "$ref": "#/entities/AdminRecord" },
+      "description": "Authorized admin UIDs"
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Append-only user and admin activity monitoring log readable only by admins"
+    },
+    "/blockedEmails/{blockId}": {
+      "schema": { "$ref": "#/entities/BlockedEmailRecord" },
+      "description": "Persistent Admin Gmail block list preventing blocked Gmail users from using the app until unblocked"
+    },
+    "/appConfig/{docId}": {
+      "schema": { "$ref": "#/entities/AppUpdateConfig" },
+      "description": "Public update metadata (/appConfig/update) and real-time sync broadcast (/appConfig/liveSync) managed by admins"
+    },
+    "/mediaItems/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaItem" },
+      "description": "Admin-managed Movies, Series, and Cartoons catalog"
+    },
+    "/mediaItems/{mediaId}/seasons/{seasonId}": {
+      "schema": { "$ref": "#/entities/MediaSeason" },
+      "description": "Seasons subcollection under episodic Series/Cartoons"
+    },
+    "/mediaItems/{mediaId}/episodes/{episodeId}": {
+      "schema": { "$ref": "#/entities/MediaEpisode" },
+      "description": "Episodes subcollection under episodic Series/Cartoons"
+    },
+    "/users/{userId}/mediaWatchlist/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaWatchlistItem" },
+      "description": "Owner-isolated personal watchlist for Movies, Series, and Cartoons"
+    },
+    "/users/{userId}/playbackProgress/{progressId}": {
+      "schema": { "$ref": "#/entities/PlaybackProgress" },
+      "description": "Owner-isolated VOD resume positions and continue watching state"
+    },
+    "/users/{userId}/recentlyViewed/{mediaId}": {
+      "schema": { "$ref": "#/entities/RecentlyViewedMedia" },
+      "description": "Owner-isolated recently viewed media detail history"
+    }
+  }
+}

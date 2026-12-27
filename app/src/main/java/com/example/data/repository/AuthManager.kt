@@ -1,0 +1,520 @@
+package com.example.data.repository
+
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.util.Log
+import androidx.credentials.ClearCredentialStateRequest
+import androidx.credentials.CredentialManager
+import androidx.credentials.CustomCredential
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.exceptions.GetCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialException
+import androidx.credentials.exceptions.GetCredentialProviderConfigurationException
+import androidx.credentials.exceptions.GetCredentialUnsupportedException
+import androidx.credentials.exceptions.NoCredentialException
+import com.example.R
+import com.example.ui.screens.auth.AuthErrorMapper
+import com.google.android.libraries.identity.googleid.GetGoogleIdOption
+import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
+import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
+import com.google.firebase.Firebase
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthWebException
+import com.google.firebase.auth.FirebaseUser
+import com.google.firebase.auth.GoogleAuthProvider
+import com.google.firebase.auth.OAuthProvider
+import com.google.firebase.auth.auth
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+
+tailrec fun Context?.findActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findActivity()
+    else -> null
+}
+
+private fun formatSanitizedCredentialError(e: GetCredentialException): String {
+    val raw = e.errorMessage?.toString().orEmpty()
+        .replace(Regex("[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}"), "[redacted-email]")
+        .replace(Regex("[A-Za-z0-9_-]{32,}"), "[redacted]")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(90)
+    return if (raw.isNotBlank()) "${e.type}: $raw" else e.type
+}
+
+fun FirebaseUser.resolveEmailAddress(): String =
+    email?.takeIf { it.isNotBlank() }
+        ?: providerData.firstOrNull { !it.email.isNullOrBlank() }?.email
+        ?: ""
+
+fun FirebaseUser.resolveDisplayName(): String =
+    displayName?.takeIf { it.isNotBlank() }
+        ?: providerData.firstOrNull { !it.displayName.isNullOrBlank() }?.displayName
+        ?: resolveEmailAddress().substringBefore("@").takeIf { it.isNotBlank() }
+        ?: "IP TV Viewer"
+
+fun FirebaseUser.resolvePhotoUrlString(): String =
+    photoUrl?.toString()?.takeIf { it.isNotBlank() }
+        ?: providerData.firstOrNull { it.photoUrl != null }?.photoUrl?.toString()
+        ?: ""
+
+fun FirebaseAuth.authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
+    val listener = FirebaseAuth.AuthStateListener { auth ->
+        trySend(auth.currentUser)
+    }
+    addAuthStateListener(listener)
+    awaitClose { removeAuthStateListener(listener) }
+}
+
+/**
+ * Silent single-call startup check for returning users who already authorized this app.
+ * Never chains a second Credential Manager popup automatically to avoid Android 11-16
+ * dialog collisions or One Tap cooldown suppression.
+ */
+fun attemptAutoSignIn(
+    context: Context,
+    credentialManager: CredentialManager,
+    onAuthSuccess: () -> Unit,
+    onUnauthenticated: () -> Unit,
+    scope: CoroutineScope,
+    onNeedsAccountPicker: () -> Unit = onUnauthenticated
+) {
+    if (Firebase.auth.currentUser != null) {
+        AuthDiagnostics.recordEvent("Active Firebase session restored")
+        onAuthSuccess()
+        return
+    }
+    if (!AuthDiagnostics.isPlayServicesAvailable(context)) {
+        val status = AuthDiagnostics.playServicesStatusLabel(context)
+        AuthDiagnostics.recordEvent("Play Services unavailable ($status)")
+        onUnauthenticated()
+        return
+    }
+    val activity = context.findActivity() ?: run {
+        onUnauthenticated()
+        return
+    }
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        AuthDiagnostics.recordEvent("default_web_client_id missing")
+        onUnauthenticated()
+        return
+    }
+    val googleIdOption = GetGoogleIdOption.Builder()
+        .setFilterByAuthorizedAccounts(true)
+        .setServerClientId(clientId)
+        .setAutoSelectEnabled(true)
+        .build()
+    val request = GetCredentialRequest.Builder()
+        .addCredentialOption(googleIdOption)
+        .build()
+    scope.launch {
+        try {
+            val response = withTimeoutOrNull(8_000L) {
+                credentialManager.getCredential(activity, request)
+            }
+            if (response == null) {
+                AuthDiagnostics.recordEvent("Auto sign-in timed out")
+                onUnauthenticated()
+                return@launch
+            }
+            val cred = response.credential
+            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                val token = GoogleIdTokenCredential.createFrom(cred.data).idToken
+                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(token, null)).await()
+                AuthDiagnostics.recordEvent("Auto sign-in succeeded")
+                onAuthSuccess()
+            } else {
+                onNeedsAccountPicker()
+            }
+        } catch (e: NoCredentialException) {
+            AuthDiagnostics.recordEvent("No pre-authorized account yet")
+            onNeedsAccountPicker()
+        } catch (e: GetCredentialCancellationException) {
+            AuthDiagnostics.recordEvent("Auto sign-in dismissed")
+            Log.w("Auth", "Auto Google Sign-In cancelled or dismissed")
+            onUnauthenticated()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            AuthDiagnostics.recordEvent("Auto sign-in skipped (${e.javaClass.simpleName})")
+            Log.w("Auth", "Auto sign-in unavailable: ${e.javaClass.simpleName}")
+            onUnauthenticated()
+        }
+    }
+}
+
+/**
+ * Interactive 3-tier Google Account Sign-In for Android 11-16+:
+ * 1) Verifies Google Play Services availability (falls back to Web OAuth if missing/outdated).
+ * 2) Requests GetSignInWithGoogleOption (official Google sheet, bypasses One Tap cooldown).
+ * 3) On NoCredentialException, tries GetGoogleIdOption(filterByAuthorizedAccounts = false)
+ *    for OEM Android 11-13 ROM compatibility.
+ * 4) If still no device credentials or provider unsupported, automatically opens Firebase's
+ *    official Google Web OAuth account chooser (prompt=select_account) so real Gmail login
+ *    works even on emulators or devices where Credential Manager returns "No accounts found".
+ */
+fun onGoogleSignInClicked(
+    context: Context,
+    credentialManager: CredentialManager,
+    onAuthSuccess: () -> Unit,
+    onAuthError: (String) -> Unit,
+    scope: CoroutineScope,
+    onAuthCancelled: () -> Unit = {},
+    fallbackToWebOAuth: Boolean = true,
+    onFallbackInfo: (String) -> Unit = {},
+    onPreviewNoAccounts: (() -> Unit)? = null
+) {
+    val activity = context.findActivity() ?: run {
+        AuthDiagnostics.recordEvent("Missing Activity context")
+        onAuthError("Unable to launch Google Sign-In without an Activity context.")
+        return
+    }
+
+    if (!AuthDiagnostics.isPlayServicesAvailable(context)) {
+        val status = AuthDiagnostics.playServicesStatusLabel(context)
+        AuthDiagnostics.recordEvent("Google Play Services: $status")
+        if (AuthDiagnostics.isLikelyEmulator() && onPreviewNoAccounts != null) {
+            onFallbackInfo("AI Studio Preview has Google Play Services '$status' and no saved phone accounts. Use Guest Mode, Email Login, or test Google Sign-In on a real phone.")
+            onPreviewNoAccounts()
+        } else if (fallbackToWebOAuth) {
+            onFallbackInfo("Google Play Services status: $status. Opening Google Web Sign-In instead.")
+            onGoogleWebSignInClicked(
+                context = context,
+                loginHintEmail = null,
+                onAuthSuccess = onAuthSuccess,
+                onAuthError = onAuthError,
+                onAuthCancelled = onAuthCancelled,
+                scope = scope
+            )
+        } else {
+            onAuthError("Google Play Services is $status on this device. Please update Play Services or use Web Sign-In.")
+        }
+        return
+    }
+
+    val clientId = try {
+        context.getString(R.string.default_web_client_id)
+    } catch (_: Exception) {
+        AuthDiagnostics.recordEvent("default_web_client_id missing")
+        if (fallbackToWebOAuth) {
+            onGoogleWebSignInClicked(
+                context = context,
+                loginHintEmail = null,
+                onAuthSuccess = onAuthSuccess,
+                onAuthError = onAuthError,
+                onAuthCancelled = onAuthCancelled,
+                scope = scope
+            )
+        } else {
+            onAuthError("Google Sign-In configuration missing (default_web_client_id).")
+        }
+        return
+    }
+
+    scope.launch {
+        try {
+            // Tier 1: Official Sign-In with Google dialog (one option per request)
+            val signInOption = GetSignInWithGoogleOption.Builder(serverClientId = clientId).build()
+            val primaryRequest = GetCredentialRequest.Builder()
+                .addCredentialOption(signInOption)
+                .build()
+            val cred = try {
+                credentialManager.getCredential(activity, primaryRequest).credential
+            } catch (primaryNoCred: NoCredentialException) {
+                // Tier 2: Discover all device Google accounts on OEM Android 11-13 ROMs
+                val detail = formatSanitizedCredentialError(primaryNoCred)
+                AuthDiagnostics.recordEvent("Tier 1 $detail; retrying all-accounts query")
+                Log.w("Auth", "Primary Google sheet returned NoCredentialException; trying GetGoogleIdOption(filter=false)")
+                val allAccountsOption = GetGoogleIdOption.Builder()
+                    .setFilterByAuthorizedAccounts(false)
+                    .setServerClientId(clientId)
+                    .setAutoSelectEnabled(false)
+                    .build()
+                val secondaryRequest = GetCredentialRequest.Builder()
+                    .addCredentialOption(allAccountsOption)
+                    .build()
+                credentialManager.getCredential(activity, secondaryRequest).credential
+            }
+
+            if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
+                val idToken = GoogleIdTokenCredential.createFrom(cred.data).idToken
+                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+                AuthDiagnostics.recordEvent("Credential Manager sign-in succeeded")
+                onAuthSuccess()
+            } else if (fallbackToWebOAuth) {
+                AuthDiagnostics.recordEvent("Unexpected credential type; falling back to Web OAuth")
+                onGoogleWebSignInClicked(
+                    context = context,
+                    loginHintEmail = null,
+                    onAuthSuccess = onAuthSuccess,
+                    onAuthError = onAuthError,
+                    onAuthCancelled = onAuthCancelled,
+                    scope = scope
+                )
+            } else {
+                onAuthError("Unexpected credential type returned by Google.")
+            }
+        } catch (e: GetCredentialCancellationException) {
+            AuthDiagnostics.recordEvent("Google Sign-In cancelled by user")
+            Log.w("Auth", "Google Sign-In flow cancelled or dismissed")
+            onAuthCancelled()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: NoCredentialException) {
+            val detail = formatSanitizedCredentialError(e)
+            if (AuthDiagnostics.isLikelyEmulator()) {
+                AuthDiagnostics.recordEvent("Preview/Emulator $detail (expected Preview limit; no phone Gmail)")
+                Log.w("Auth", "Preview/Emulator has no saved Google accounts (expected environment limitation)")
+                if (onPreviewNoAccounts != null) {
+                    onFallbackInfo("AI Studio Preview does not include your phone's Google accounts (Preview limit, not an app bug). Use Guest Mode, Email Login, or try Web Sign-In.")
+                    onPreviewNoAccounts()
+                } else if (fallbackToWebOAuth) {
+                    onFallbackInfo("Preview/Emulator environment has no saved device Gmail. Opening Google Web Sign-In.")
+                    onGoogleWebSignInClicked(
+                        context = context,
+                        loginHintEmail = null,
+                        onAuthSuccess = onAuthSuccess,
+                        onAuthError = onAuthError,
+                        onAuthCancelled = onAuthCancelled,
+                        scope = scope
+                    )
+                } else {
+                    onAuthError("No Google accounts found in AI Studio Preview. Use Guest Mode or test on a real Android phone.")
+                }
+            } else {
+                AuthDiagnostics.recordEvent("Tier 2 $detail (check SHA-1 / Play Services / device Gmail)")
+                Log.w("Auth", "No Google accounts returned by Credential Manager; using Web OAuth fallback")
+                if (fallbackToWebOAuth) {
+                    onFallbackInfo("Credential Manager reported no matching device accounts. Opening Google's official Web Sign-In.")
+                    onGoogleWebSignInClicked(
+                        context = context,
+                        loginHintEmail = null,
+                        onAuthSuccess = onAuthSuccess,
+                        onAuthError = onAuthError,
+                        onAuthCancelled = onAuthCancelled,
+                        scope = scope
+                    )
+                } else {
+                    onAuthError("No Google accounts were returned on this device. Open 'Login Help & Diagnostics' to verify Play Services and SHA-1, or use Web Sign-In.")
+                }
+            }
+        } catch (e: GetCredentialProviderConfigurationException) {
+            val detail = formatSanitizedCredentialError(e)
+            AuthDiagnostics.recordEvent("Provider config: $detail")
+            Log.w("Auth", "Credential provider misconfigured; using Web OAuth fallback")
+            if (fallbackToWebOAuth) {
+                onFallbackInfo("Device credential provider is outdated or unavailable. Opening Google Web Sign-In.")
+                onGoogleWebSignInClicked(
+                    context = context,
+                    loginHintEmail = null,
+                    onAuthSuccess = onAuthSuccess,
+                    onAuthError = onAuthError,
+                    onAuthCancelled = onAuthCancelled,
+                    scope = scope
+                )
+            } else {
+                onAuthError("Google Play Services Credential Provider is unavailable. Please update Google Play Services.")
+            }
+        } catch (e: GetCredentialUnsupportedException) {
+            val detail = formatSanitizedCredentialError(e)
+            AuthDiagnostics.recordEvent("Unsupported: $detail")
+            Log.w("Auth", "Credential Manager unsupported; using Web OAuth fallback")
+            if (fallbackToWebOAuth) {
+                onFallbackInfo("This device does not support Credential Manager sheets. Opening Google Web Sign-In.")
+                onGoogleWebSignInClicked(
+                    context = context,
+                    loginHintEmail = null,
+                    onAuthSuccess = onAuthSuccess,
+                    onAuthError = onAuthError,
+                    onAuthCancelled = onAuthCancelled,
+                    scope = scope
+                )
+            } else {
+                onAuthError("Credential Manager is not supported on this device. Please use Google Web Sign-In.")
+            }
+        } catch (e: GetCredentialException) {
+            val detail = formatSanitizedCredentialError(e)
+            AuthDiagnostics.recordEvent("Credential error: $detail")
+            Log.w("Auth", "Credential Manager exception (${e.javaClass.simpleName}); using Web OAuth fallback")
+            if (fallbackToWebOAuth) {
+                onFallbackInfo("Could not open device account sheet. Opening Google Web Sign-In.")
+                onGoogleWebSignInClicked(
+                    context = context,
+                    loginHintEmail = null,
+                    onAuthSuccess = onAuthSuccess,
+                    onAuthError = onAuthError,
+                    onAuthCancelled = onAuthCancelled,
+                    scope = scope
+                )
+            } else {
+                onAuthError("Google Sign-In could not complete (${e.type}). Please try Web Sign-In.")
+            }
+        } catch (e: Exception) {
+            AuthDiagnostics.recordEvent("Sign-in error (${e.javaClass.simpleName})")
+            Log.w("Auth", "Google Sign-In fallback triggered (${e.javaClass.simpleName})")
+            if (fallbackToWebOAuth) {
+                onFallbackInfo("Could not open device account sheet. Opening Google Web Sign-In.")
+                onGoogleWebSignInClicked(
+                    context = context,
+                    loginHintEmail = null,
+                    onAuthSuccess = onAuthSuccess,
+                    onAuthError = onAuthError,
+                    onAuthCancelled = onAuthCancelled,
+                    scope = scope
+                )
+            } else {
+                onAuthError(
+                    AuthErrorMapper.mapErrorMessage(
+                        errorCode = (e as? FirebaseAuthException)?.errorCode,
+                        rawMessage = e.localizedMessage
+                    )
+                )
+            }
+        }
+    }
+}
+
+fun onGoogleWebSignInClicked(
+    context: Context,
+    loginHintEmail: String? = null,
+    onAuthSuccess: () -> Unit,
+    onAuthError: (String) -> Unit,
+    onAuthCancelled: () -> Unit = {},
+    scope: CoroutineScope
+) {
+    val activity = context.findActivity() ?: run {
+        AuthDiagnostics.recordEvent("Web OAuth missing Activity context")
+        onAuthError("Unable to launch Google Sign-In without an Activity context.")
+        return
+    }
+    val providerBuilder = OAuthProvider.newBuilder("google.com")
+        .setScopes(listOf("email", "profile"))
+        .addCustomParameter("prompt", "select_account")
+    if (!loginHintEmail.isNullOrBlank()) {
+        providerBuilder.addCustomParameter("login_hint", loginHintEmail.trim())
+    }
+    val provider = providerBuilder.build()
+
+    scope.launch {
+        try {
+            val pending = Firebase.auth.pendingAuthResult
+            val result = if (pending != null) {
+                pending.await()
+            } else {
+                Firebase.auth.startActivityForSignInWithProvider(activity, provider).await()
+            }
+            if (result.user != null) {
+                AuthDiagnostics.recordEvent("Google Web OAuth sign-in succeeded")
+                onAuthSuccess()
+            } else {
+                AuthDiagnostics.recordEvent("Google Web OAuth returned null user")
+                onAuthError("Google Sign-In did not return an account.")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: FirebaseAuthWebException) {
+            val msg = e.localizedMessage ?: e.message ?: "Google Sign-In failed"
+            if (
+                e.errorCode == "ERROR_WEB_CONTEXT_CANCELED" ||
+                msg.contains("cancel", ignoreCase = true) ||
+                msg.contains("closed", ignoreCase = true)
+            ) {
+                AuthDiagnostics.recordEvent("Google Web OAuth cancelled")
+                Log.w("Auth", "Google Web OAuth cancelled or dismissed")
+                onAuthCancelled()
+            } else {
+                AuthDiagnostics.recordEvent("Google Web OAuth error (${e.errorCode})")
+                Log.w("Auth", "Google Web OAuth error (${e.errorCode})")
+                onAuthError(
+                    AuthErrorMapper.mapErrorMessage(
+                        errorCode = e.errorCode,
+                        rawMessage = msg
+                    )
+                )
+            }
+        } catch (e: Exception) {
+            val msg = e.localizedMessage ?: "Google Sign-In failed"
+            if (msg.contains("cancel", ignoreCase = true) || msg.contains("closed", ignoreCase = true)) {
+                AuthDiagnostics.recordEvent("Google Web OAuth cancelled")
+                Log.w("Auth", "Google Web OAuth cancelled or dismissed")
+                onAuthCancelled()
+            } else {
+                val code = (e as? FirebaseAuthException)?.errorCode
+                AuthDiagnostics.recordEvent("Google Web OAuth error (${code ?: e.javaClass.simpleName})")
+                Log.e("Auth", "Google Web OAuth sign-in failed: ${e.javaClass.simpleName}")
+                onAuthError(
+                    AuthErrorMapper.mapErrorMessage(
+                        errorCode = code,
+                        rawMessage = msg
+                    )
+                )
+            }
+        }
+    }
+}
+
+fun sendPasswordResetEmailHelper(
+    email: String,
+    scope: CoroutineScope,
+    onSuccess: (String) -> Unit,
+    onError: (String) -> Unit
+) {
+    val cleanEmail = email.trim()
+    scope.launch {
+        try {
+            Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
+            AuthDiagnostics.recordEvent("Password reset email requested")
+            onSuccess("Password reset link sent to $cleanEmail. Please check your inbox and spam folder.")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val code = (e as? FirebaseAuthException)?.errorCode
+            AuthDiagnostics.recordEvent("Password reset failed (${code ?: e.javaClass.simpleName})")
+            onError(
+                AuthErrorMapper.mapErrorMessage(
+                    errorCode = code,
+                    rawMessage = e.localizedMessage
+                )
+            )
+        }
+    }
+}
+
+fun signOutUser(
+    credentialManager: CredentialManager,
+    scope: CoroutineScope,
+    onBeforeSignOut: (suspend () -> Unit)? = null,
+    onSignOutComplete: () -> Unit = {}
+) {
+    scope.launch {
+        withContext(NonCancellable) {
+            try {
+                onBeforeSignOut?.let { cleanup ->
+                    runCatching { cleanup() }
+                        .onFailure { Log.w("Auth", "Pre-signout cleanup warning: ${it.javaClass.simpleName}") }
+                }
+                credentialManager.clearCredentialState(ClearCredentialStateRequest())
+                AuthDiagnostics.recordEvent("Signed out and credential state cleared")
+            } catch (e: Exception) {
+                Log.w("Auth", "Failed to clear credential state: ${e.javaClass.simpleName}")
+            } finally {
+                Firebase.auth.signOut()
+                onSignOutComplete()
+            }
+        }
+    }
+}

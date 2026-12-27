@@ -1,0 +1,6 @@
+{
+  "name": "IP TV Channel",
+  "description": "International live TV streaming platform with country directories, category browsing, favorites, watch history, live HLS player, and admin dashboard.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -20,6 +20,7 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.FirebaseAuthException
 import com.google.firebase.auth.FirebaseAuthWebException
@@ -91,7 +92,12 @@ fun attemptAutoSignIn(
     scope: CoroutineScope,
     onNeedsAccountPicker: () -> Unit = onUnauthenticated
 ) {
-    if (Firebase.auth.currentUser != null) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        AuthDiagnostics.recordEvent("FirebaseApp not initialized")
+        onUnauthenticated()
+        return
+    }
+    if (runCatching { Firebase.auth.currentUser }.getOrNull() != null) {
         AuthDiagnostics.recordEvent("Active Firebase session restored")
         onAuthSuccess()
         return
@@ -508,7 +514,7 @@ fun signOutUser(
             } catch (e: Exception) {
                 Log.w("Auth", "Failed to clear credential state: ${e.javaClass.simpleName}")
             } finally {
-                Firebase.auth.signOut()
+                runCatching { Firebase.auth.signOut() }
                 onSignOutComplete()
             }
         }

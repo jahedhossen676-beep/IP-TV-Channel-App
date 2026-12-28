@@ -2,12 +2,15 @@ package com.example.data.preferences
 
 import android.content.Context
 import androidx.datastore.core.DataStore
+import androidx.datastore.core.handlers.ReplaceFileCorruptionHandler
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.emptyPreferences
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import java.io.IOException
 import com.example.data.model.AutoSyncTelemetry
 import com.example.data.model.Channel
 import com.example.data.model.ChannelStatus
@@ -24,11 +27,15 @@ import com.example.playback.VideoQualityPreference
 import com.example.ui.strings.AppLanguage
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import org.json.JSONArray
 import org.json.JSONObject
 
-private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "iptv_preferences")
+private val Context.dataStore: DataStore<Preferences> by preferencesDataStore(
+    name = "iptv_preferences",
+    corruptionHandler = ReplaceFileCorruptionHandler { emptyPreferences() }
+)
 
 object GuestLocalStorageCodec {
     private const val MAX_ENTRIES = 200
@@ -245,87 +252,95 @@ class AppPreferences(private val context: Context) {
     private val cachedCatalogTotalKey = longPreferencesKey("cached_catalog_total")
     private val cachedCatalogPlayableKey = longPreferencesKey("cached_catalog_playable")
 
-    val darkModeFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    private val safeDataFlow: Flow<Preferences> = context.dataStore.data.catch { err ->
+        if (err is IOException) {
+            emit(emptyPreferences())
+        } else {
+            throw err
+        }
+    }
+
+    val darkModeFlow: Flow<Boolean> = safeDataFlow.map { prefs ->
         prefs[darkModeKey] ?: true
     }
 
-    val languageFlow: Flow<AppLanguage> = context.dataStore.data.map { prefs ->
+    val languageFlow: Flow<AppLanguage> = safeDataFlow.map { prefs ->
         val code = prefs[languageKey] ?: AppLanguage.EN.code
         AppLanguage.entries.firstOrNull { it.code == code } ?: AppLanguage.EN
     }
 
-    val backgroundPlayFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val backgroundPlayFlow: Flow<Boolean> = safeDataFlow.map { prefs ->
         prefs[backgroundPlayKey] ?: true
     }
 
-    val preferredQualityFlow: Flow<VideoQualityPreference> = context.dataStore.data.map { prefs ->
+    val preferredQualityFlow: Flow<VideoQualityPreference> = safeDataFlow.map { prefs ->
         VideoQualityPreference.fromKey(prefs[preferredQualityKey])
     }
 
-    val authorizedStreamsFlow: Flow<Map<String, AuthorizedStreamConfig>> = context.dataStore.data.map { prefs ->
+    val authorizedStreamsFlow: Flow<Map<String, AuthorizedStreamConfig>> = safeDataFlow.map { prefs ->
         val map = OfficialBroadcasterIntegration.decodeOverrides(prefs[authorizedStreamsKey])
         OfficialBroadcasterIntegration.syncRuntimeRegistry(map)
         map
     }
 
-    val playbackChecklistsFlow: Flow<Map<String, PlaybackVerificationChecklist>> = context.dataStore.data.map { prefs ->
+    val playbackChecklistsFlow: Flow<Map<String, PlaybackVerificationChecklist>> = safeDataFlow.map { prefs ->
         PlaybackChecklistCodec.decodeMap(prefs[playbackChecklistsKey])
     }
 
-    val monitorIntervalMinutesFlow: Flow<Long> = context.dataStore.data.map { prefs ->
+    val monitorIntervalMinutesFlow: Flow<Long> = safeDataFlow.map { prefs ->
         (prefs[monitorIntervalKey] ?: 30L).coerceIn(5L, 240L)
     }
 
-    val guestFavoritesFlow: Flow<List<FavoriteChannel>> = context.dataStore.data.map { prefs ->
+    val guestFavoritesFlow: Flow<List<FavoriteChannel>> = safeDataFlow.map { prefs ->
         GuestLocalStorageCodec.decodeFavorites(prefs[guestFavoritesKey])
     }
 
-    val guestWatchHistoryFlow: Flow<List<WatchHistoryEntry>> = context.dataStore.data.map { prefs ->
+    val guestWatchHistoryFlow: Flow<List<WatchHistoryEntry>> = safeDataFlow.map { prefs ->
         GuestLocalStorageCodec.decodeWatchHistory(prefs[guestWatchHistoryKey])
     }
 
-    val guestModeFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+    val guestModeFlow: Flow<Boolean> = safeDataFlow.map { prefs ->
         prefs[guestModeKey] ?: false
     }
 
-    val lastTopLevelRouteFlow: Flow<String> = context.dataStore.data.map { prefs ->
+    val lastTopLevelRouteFlow: Flow<String> = safeDataFlow.map { prefs ->
         prefs[lastTopLevelRouteKey] ?: "home"
     }
 
-    val lastAutoSyncTimeMsFlow: Flow<Long> = context.dataStore.data.map { prefs ->
+    val lastAutoSyncTimeMsFlow: Flow<Long> = safeDataFlow.map { prefs ->
         prefs[lastAutoSyncTimeMsKey] ?: 0L
     }
 
-    val savedUpdateApkUrlFlow: Flow<String> = context.dataStore.data.map { prefs ->
+    val savedUpdateApkUrlFlow: Flow<String> = safeDataFlow.map { prefs ->
         prefs[savedUpdateApkUrlKey].orEmpty()
     }
 
-    val savedUpdateSha256Flow: Flow<String> = context.dataStore.data.map { prefs ->
+    val savedUpdateSha256Flow: Flow<String> = safeDataFlow.map { prefs ->
         prefs[savedUpdateSha256Key].orEmpty()
     }
 
-    val customLiveChannelsFlow: Flow<List<Channel>> = context.dataStore.data.map { prefs ->
+    val customLiveChannelsFlow: Flow<List<Channel>> = safeDataFlow.map { prefs ->
         GuestLocalStorageCodec.decodeCustomChannels(prefs[customLiveChannelsKey])
     }
 
-    val savedXtreamConnectionFlow: Flow<Pair<String, String>> = context.dataStore.data.map { prefs ->
+    val savedXtreamConnectionFlow: Flow<Pair<String, String>> = safeDataFlow.map { prefs ->
         (prefs[xtreamServerUrlKey].orEmpty()) to (prefs[xtreamUsernameKey].orEmpty())
     }
 
-    val cachedAdminUidFlow: Flow<String> = context.dataStore.data.map { prefs ->
+    val cachedAdminUidFlow: Flow<String> = safeDataFlow.map { prefs ->
         prefs[cachedAdminUidKey].orEmpty()
     }
 
-    val cachedAdminVerifiedAtMsFlow: Flow<Long> = context.dataStore.data.map { prefs ->
+    val cachedAdminVerifiedAtMsFlow: Flow<Long> = safeDataFlow.map { prefs ->
         (prefs[cachedAdminVerifiedAtMsKey] ?: 0L).coerceAtLeast(0L)
     }
 
-    val cachedCatalogCountsFlow: Flow<Pair<Long, Long>> = context.dataStore.data.map { prefs ->
+    val cachedCatalogCountsFlow: Flow<Pair<Long, Long>> = safeDataFlow.map { prefs ->
         (prefs[cachedCatalogTotalKey] ?: 0L).coerceAtLeast(0L) to
             (prefs[cachedCatalogPlayableKey] ?: 0L).coerceAtLeast(0L)
     }
 
-    val autoSyncTelemetryFlow: Flow<AutoSyncTelemetry> = context.dataStore.data.map { prefs ->
+    val autoSyncTelemetryFlow: Flow<AutoSyncTelemetry> = safeDataFlow.map { prefs ->
         val raw = prefs[autoSyncTelemetryJsonKey]
         if (raw.isNullOrBlank()) {
             AutoSyncTelemetry()
@@ -522,7 +537,7 @@ class AppPreferences(private val context: Context) {
         }
     }
 
-    val syncImportHistoryFlow: Flow<SyncImportHistorySnapshot> = context.dataStore.data.map { prefs ->
+    val syncImportHistoryFlow: Flow<SyncImportHistorySnapshot> = safeDataFlow.map { prefs ->
         SyncImportHistoryCodec.decode(prefs[syncImportHistoryJsonKey])
     }
 

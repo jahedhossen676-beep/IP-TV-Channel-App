@@ -2,20 +2,131 @@ package com.example
 
 import android.app.Application
 import android.content.ComponentCallbacks2
+import android.content.Context
 import android.graphics.Bitmap
 import android.os.Build
+import android.util.Log
 import coil.Coil
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.playback.DeviceMemoryProfile
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
- * Application entry point configuring Coil image caching, RAM-tier memory bounds,
+ * Local-only crash report recorder that persists the latest uncaught exception
+ * (without PII, tokens, or network upload) to app-private storage so a user can
+ * view and copy the exact device stack trace on the next launch.
+ */
+object StartupCrashRecorder {
+    private const val FILE_NAME = "last_crash_report.txt"
+    private const val MAX_REPORT_CHARS = 4000
+    private const val MAX_STACK_LINES = 28
+
+    @Volatile
+    private var installed = false
+
+    private var previousHandler: Thread.UncaughtExceptionHandler? = null
+
+    fun install(context: Context) {
+        if (installed) return
+        val appCtx = context.applicationContext ?: context
+        synchronized(this) {
+            if (installed) return
+            val existing = Thread.getDefaultUncaughtExceptionHandler()
+            previousHandler = existing
+            Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+                runCatching {
+                    saveReport(appCtx, buildReport(thread.name, throwable))
+                }
+                existing?.uncaughtException(thread, throwable)
+            }
+            installed = true
+        }
+    }
+
+    internal fun buildReport(threadName: String, throwable: Throwable): String {
+        val timestamp = runCatching {
+            SimpleDateFormat("yyyy-MM-dd HH:mm:ss z", Locale.US).format(Date())
+        }.getOrDefault("unknown-time")
+        val sanitizedMessage = sanitize(throwable.message.orEmpty().ifBlank { "(no message)" })
+        val header = buildString {
+            appendLine("Time: $timestamp")
+            appendLine("App: ${BuildConfig.APPLICATION_ID} v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})")
+            appendLine("Device: ${Build.MANUFACTURER} ${Build.MODEL} | Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Thread: $threadName")
+            appendLine("Exception: ${throwable.javaClass.name}: $sanitizedMessage")
+            appendLine("--- Stack Trace ---")
+        }
+        val traceLines = mutableListOf<String>()
+        var current: Throwable? = throwable
+        var depth = 0
+        while (current != null && depth < 3 && traceLines.size < MAX_STACK_LINES) {
+            if (depth > 0) {
+                traceLines.add("Caused by: ${current.javaClass.name}: ${sanitize(current.message.orEmpty())}")
+            }
+            val remaining = (MAX_STACK_LINES - traceLines.size).coerceAtLeast(1)
+            current.stackTrace.take(remaining).forEach { frame ->
+                traceLines.add("  at $frame")
+            }
+            current = current.cause?.takeIf { it !== current }
+            depth++
+        }
+        return (header + traceLines.joinToString("\n")).take(MAX_REPORT_CHARS)
+    }
+
+    private fun sanitize(input: String): String = input
+        .replace(Regex("[\\w.%+-]+@[\\w.-]+\\.[A-Za-z]{2,}"), "[redacted-email]")
+        .replace(Regex("eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+(?:\\.[A-Za-z0-9_-]+)?"), "[redacted-jwt]")
+        .replace(
+            Regex("(?i)(password|passwd|pwd|secret|token|apikey|api_key|authorization)\\s*([:=])\\s*\\S+"),
+            "$1$2[redacted]"
+        )
+        .replace(Regex("[A-Za-z0-9_-]{32,}"), "[redacted-token]")
+        .replace(Regex("\\s+"), " ")
+        .trim()
+        .take(300)
+
+    internal fun reportFile(context: Context): File = File(context.filesDir, FILE_NAME)
+
+    internal fun saveReport(context: Context, report: String) {
+        val file = reportFile(context)
+        file.parentFile?.mkdirs()
+        file.writeText(report.take(MAX_REPORT_CHARS), Charsets.UTF_8)
+    }
+
+    fun readLastCrash(context: Context): String? = runCatching {
+        val file = reportFile(context)
+        if (!file.exists()) null
+        else file.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    fun clearLastCrash(context: Context) {
+        runCatching {
+            val file = reportFile(context)
+            if (file.exists()) file.delete()
+        }
+    }
+}
+
+/**
+ * Application entry point configuring crash recording, Coil image caching, RAM-tier memory bounds,
  * and OS memory-pressure trimming so budget and 4GB RAM Android devices stay responsive without hanging.
  */
 class IpTvApplication : Application(), ImageLoaderFactory {
+
+    override fun onCreate() {
+        super.onCreate()
+        runCatching {
+            StartupCrashRecorder.install(this)
+        }.onFailure { err ->
+            Log.w("IpTvApplication", "StartupCrashRecorder setup skipped", err)
+        }
+    }
 
     override fun newImageLoader(): ImageLoader {
         val budget = runCatching { DeviceMemoryProfile.budgetForContext(this) }

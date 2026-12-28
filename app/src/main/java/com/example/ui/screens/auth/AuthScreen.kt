@@ -86,7 +86,9 @@ fun AuthScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val lifecycleOwner = LocalLifecycleOwner.current
-    val credentialManager = remember(context) { CredentialManager.create(context) }
+    val credentialManager = remember(context) {
+        runCatching { CredentialManager.create(context) }.getOrNull()
+    }
 
     var authMode by rememberSaveable { mutableStateOf(AuthMode.WELCOME) }
     var isLoading by remember { mutableStateOf(false) }
@@ -99,28 +101,49 @@ fun AuthScreen(
         errorMessage = null
         infoBannerMessage = null
         isLoading = true
-        onGoogleSignInClicked(
-            context = context,
-            credentialManager = credentialManager,
-            onAuthSuccess = {
-                isLoading = false
-                onAuthSuccess()
-            },
-            onAuthError = { msg ->
-                isLoading = false
-                errorMessage = msg
-            },
-            scope = scope,
-            onAuthCancelled = {
-                isLoading = false
-            },
-            onFallbackInfo = { note ->
-                infoBannerMessage = note
-            },
-            onPreviewNoAccounts = {
-                isLoading = false
-            }
-        )
+        val cm = credentialManager
+        if (cm == null) {
+            infoBannerMessage = "Device account picker unavailable. Opening Google Web Sign-In."
+            onGoogleWebSignInClicked(
+                context = context,
+                loginHintEmail = null,
+                onAuthSuccess = {
+                    isLoading = false
+                    onAuthSuccess()
+                },
+                onAuthError = { msg ->
+                    isLoading = false
+                    errorMessage = msg
+                },
+                onAuthCancelled = {
+                    isLoading = false
+                },
+                scope = scope
+            )
+        } else {
+            onGoogleSignInClicked(
+                context = context,
+                credentialManager = cm,
+                onAuthSuccess = {
+                    isLoading = false
+                    onAuthSuccess()
+                },
+                onAuthError = { msg ->
+                    isLoading = false
+                    errorMessage = msg
+                },
+                scope = scope,
+                onAuthCancelled = {
+                    isLoading = false
+                },
+                onFallbackInfo = { note ->
+                    infoBannerMessage = note
+                },
+                onPreviewNoAccounts = {
+                    isLoading = false
+                }
+            )
+        }
     }
 
     val triggerGoogleWebSignIn: (String?) -> Unit = { hintEmail ->
@@ -146,7 +169,7 @@ fun AuthScreen(
 
     LaunchedEffect(enableAutoSignIn) {
         if (!enableAutoSignIn) return@LaunchedEffect
-        val pending = Firebase.auth.pendingAuthResult
+        val pending = runCatching { Firebase.auth.pendingAuthResult }.getOrNull()
         if (pending != null) {
             isLoading = true
             runCatching { pending.await() }
@@ -164,21 +187,26 @@ fun AuthScreen(
             lifecycleOwner.lifecycle.currentStateFlow.first { it.isAtLeast(Lifecycle.State.RESUMED) }
             delay(250L)
             hasAutoLaunchedPicker = true
-            attemptAutoSignIn(
-                context = context,
-                credentialManager = credentialManager,
-                onAuthSuccess = {
-                    isLoading = false
-                    onAuthSuccess()
-                },
-                onUnauthenticated = {
-                    isLoading = false
-                },
-                scope = scope,
-                onNeedsAccountPicker = {
-                    isLoading = false
-                }
-            )
+            val cm = credentialManager
+            if (cm != null) {
+                attemptAutoSignIn(
+                    context = context,
+                    credentialManager = cm,
+                    onAuthSuccess = {
+                        isLoading = false
+                        onAuthSuccess()
+                    },
+                    onUnauthenticated = {
+                        isLoading = false
+                    },
+                    scope = scope,
+                    onNeedsAccountPicker = {
+                        isLoading = false
+                    }
+                )
+            } else {
+                isLoading = false
+            }
         }
     }
 

@@ -17,8 +17,10 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.annotation.RequiresApi
-import androidx.compose.material3.windowsizeclass.ExperimentalMaterial3WindowSizeClassApi
-import androidx.compose.material3.windowsizeclass.calculateWindowSizeClass
+import android.content.ClipData
+import android.content.ClipboardManager
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -57,15 +59,55 @@ import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdateInstaller
 import com.example.update.AppUpdatePolicy
 import com.example.update.AppUpdateRepository
+import android.util.Log
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.mutableFloatStateOf
-import kotlinx.coroutines.Job
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.example.ui.components.IpTvBrandLogo
+import com.example.ui.theme.CrispWhite
+import com.example.ui.theme.DeepNavy
+import com.example.ui.theme.ElectricBlue
+import com.example.ui.theme.MutedSlate
+import com.example.ui.theme.ObsidianBlack
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.launch
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.PersistentCacheSettings
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -153,34 +195,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    @OptIn(ExperimentalMaterial3WindowSizeClassApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        com.example.playback.configureAppCheck(this, intent)
-        enableEdgeToEdge()
+        val firebaseReady = ensureFirebaseInitialized(this)
+        if (firebaseReady) {
+            com.example.playback.configureAppCheck(this, intent)
+        }
+        runCatching {
+            enableEdgeToEdge()
+        }.onFailure { err ->
+            Log.w("MainActivity", "enableEdgeToEdge skipped on this device", err)
+        }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !pipReceiverRegistered) {
             val filter = IntentFilter().apply {
                 addAction(ACTION_PIP_PLAY_PAUSE)
                 addAction(ACTION_PIP_MUTE)
             }
-            ContextCompat.registerReceiver(
-                this,
-                pipActionReceiver,
-                filter,
-                ContextCompat.RECEIVER_NOT_EXPORTED
-            )
-            pipReceiverRegistered = true
+            runCatching {
+                ContextCompat.registerReceiver(
+                    this,
+                    pipActionReceiver,
+                    filter,
+                    ContextCompat.RECEIVER_NOT_EXPORTED
+                )
+                pipReceiverRegistered = true
+            }.onFailure { err ->
+                Log.w("MainActivity", "Failed to register PiP receiver", err)
+            }
         }
 
         PlaybackRuntimeState.onStateChangedForPip = {
             runOnUiThread { refreshPipParams() }
         }
-        com.example.playback.LivePlayerSessionManager.warmUp(applicationContext)
 
         setContent {
-            val windowSizeClass = calculateWindowSizeClass(this)
-            IpTvRootApp(widthSizeClass = windowSizeClass.widthSizeClass)
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val widthSizeClass = when {
+                    maxWidth < 600.dp -> WindowWidthSizeClass.Compact
+                    maxWidth < 840.dp -> WindowWidthSizeClass.Medium
+                    else -> WindowWidthSizeClass.Expanded
+                }
+                IpTvRootApp(widthSizeClass = widthSizeClass)
+            }
         }
     }
 
@@ -221,11 +278,210 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+internal fun ensureFirebaseInitialized(context: Context): Boolean {
+    return runCatching {
+        val appCtx = context.applicationContext ?: context
+        if (FirebaseApp.getApps(appCtx).isNotEmpty()) {
+            true
+        } else {
+            FirebaseApp.initializeApp(appCtx) != null || FirebaseApp.getApps(appCtx).isNotEmpty()
+        }
+    }.onFailure { err ->
+        Log.e("MainActivity", "Firebase initialization failed", err)
+    }.getOrDefault(false)
+}
+
+@Composable
+private fun FirebaseUnavailableScreen(
+    reason: String?,
+    onRetry: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBlack)
+            .safeDrawingPadding()
+            .padding(24.dp)
+            .testTag("firebase_unavailable_screen"),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            modifier = Modifier.widthIn(max = 460.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = DeepNavy),
+            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.4f))
+        ) {
+            Column(
+                modifier = Modifier.padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                IpTvBrandLogo(badgeSize = 48.dp, showWordmark = true)
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "Startup Configuration Missing",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = CrispWhite,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "Firebase could not initialize because this build is missing its configuration file (app/google-services.json).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MutedSlate,
+                    textAlign = TextAlign.Center
+                )
+                if (!reason.isNullOrBlank()) {
+                    Text(
+                        text = reason,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MutedSlate.copy(alpha = 0.8f),
+                        textAlign = TextAlign.Center
+                    )
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Button(
+                    onClick = onRetry,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ElectricBlue,
+                        contentColor = CrispWhite
+                    ),
+                    modifier = Modifier.fillMaxWidth().height(48.dp).testTag("firebase_retry_button")
+                ) {
+                    Text(text = "Retry", fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StartupCrashReportScreen(
+    report: String,
+    onCopy: () -> Unit,
+    onContinue: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBlack)
+            .safeDrawingPadding()
+            .padding(20.dp)
+            .testTag("startup_crash_report_screen"),
+        contentAlignment = Alignment.Center
+    ) {
+        Card(
+            modifier = Modifier.widthIn(max = 520.dp).fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            colors = CardDefaults.cardColors(containerColor = DeepNavy),
+            border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f))
+        ) {
+            Column(
+                modifier = Modifier
+                    .verticalScroll(rememberScrollState())
+                    .padding(20.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                IpTvBrandLogo(badgeSize = 44.dp, showWordmark = true)
+                Text(
+                    text = "Previous Crash Report",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = CrispWhite,
+                    textAlign = TextAlign.Center
+                )
+                Text(
+                    text = "The app closed unexpectedly during the previous launch. Copy this error log to fix it quickly, or continue into the app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MutedSlate,
+                    textAlign = TextAlign.Center
+                )
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp, max = 260.dp),
+                    shape = RoundedCornerShape(14.dp),
+                    color = ObsidianBlack,
+                    border = BorderStroke(1.dp, CrispWhite.copy(alpha = 0.14f))
+                ) {
+                    Text(
+                        text = report,
+                        modifier = Modifier
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 15.sp
+                        ),
+                        color = CrispWhite
+                    )
+                }
+                Button(
+                    onClick = onCopy,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ElectricBlue,
+                        contentColor = CrispWhite
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("copy_crash_report_button")
+                ) {
+                    Text(text = "Copy Crash Log", fontWeight = FontWeight.Bold)
+                }
+                OutlinedButton(
+                    onClick = onContinue,
+                    border = BorderStroke(1.dp, CrispWhite.copy(alpha = 0.28f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrispWhite),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("dismiss_crash_report_button")
+                ) {
+                    Text(text = "Continue to App", fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun IpTvRootApp(
-    widthSizeClass: androidx.compose.material3.windowsizeclass.WindowWidthSizeClass
+    widthSizeClass: WindowWidthSizeClass
 ) {
     val context = LocalContext.current
+    var pendingCrashReport by remember(context) {
+        mutableStateOf(StartupCrashRecorder.readLastCrash(context))
+    }
+    val crashReport = pendingCrashReport
+    if (crashReport != null) {
+        IpTvChannelTheme(darkTheme = true) {
+            StartupCrashReportScreen(
+                report = crashReport,
+                onCopy = {
+                    val copied = runCatching {
+                        val appCtx = context.applicationContext ?: context
+                        val cm = appCtx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("IP TV Crash Report", crashReport))
+                        cm != null
+                    }.getOrDefault(false)
+                    Toast.makeText(
+                        context,
+                        if (copied) "Crash log copied" else "Could not copy crash log",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                },
+                onContinue = {
+                    StartupCrashRecorder.clearLastCrash(context)
+                    pendingCrashReport = null
+                }
+            )
+        }
+        return
+    }
+
     val preferences = remember(context) { AppPreferences(context.applicationContext) }
     val darkMode by preferences.darkModeFlow.collectAsStateWithLifecycle(initialValue = true)
     val backgroundPlayEnabled by preferences.backgroundPlayFlow.collectAsStateWithLifecycle(initialValue = true)
@@ -235,14 +491,53 @@ private fun IpTvRootApp(
         PlaybackRuntimeState.notifyPipParamsChanged()
     }
 
-    val auth = remember { Firebase.auth }
-    val currentUser by auth.authStateFlow().collectAsStateWithLifecycle(initialValue = auth.currentUser)
+    var firebaseInitAttempt by remember { mutableIntStateOf(0) }
+    val authResult = remember(context, firebaseInitAttempt) {
+        runCatching {
+            if (!ensureFirebaseInitialized(context)) {
+                error("Default FirebaseApp is not initialized (missing app/google-services.json).")
+            }
+            Firebase.auth
+        }.onFailure { err ->
+            Log.e("MainActivity", "FirebaseAuth unavailable at startup", err)
+        }
+    }
+    val auth = authResult.getOrNull()
+    if (auth == null) {
+        IpTvChannelTheme(darkTheme = darkMode) {
+            FirebaseUnavailableScreen(
+                reason = authResult.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" },
+                onRetry = { firebaseInitAttempt++ }
+            )
+        }
+        return
+    }
+
+    val currentUser by remember(auth) { auth.authStateFlow() }
+        .collectAsStateWithLifecycle(initialValue = auth.currentUser)
     val guestMode by preferences.guestModeFlow.collectAsStateWithLifecycle(initialValue = false)
 
     val coroutineScope = rememberCoroutineScope()
-    val updateRepository = remember(context) {
-        val dbId = context.applicationContext.getString(R.string.firestore_database_id)
-        AppUpdateRepository(FirebaseFirestore.getInstance(dbId))
+    val updateRepository = remember(context, firebaseInitAttempt) {
+        runCatching {
+            val appCtx = context.applicationContext ?: context
+            val dbId = appCtx.getString(R.string.firestore_database_id)
+            val db = FirebaseFirestore.getInstance(dbId)
+            runCatching {
+                val memoryBudget = DeviceMemoryProfile.budgetForContext(appCtx)
+                val settings = FirebaseFirestoreSettings.Builder()
+                    .setLocalCacheSettings(
+                        PersistentCacheSettings.newBuilder()
+                            .setSizeBytes(memoryBudget.firestoreCacheBytes)
+                            .build()
+                    )
+                    .build()
+                db.firestoreSettings = settings
+            }
+            AppUpdateRepository(db)
+        }.onFailure { err ->
+            Log.w("MainActivity", "Firestore update repository unavailable at startup", err)
+        }.getOrNull()
     }
     var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var dismissedUpdateCode by rememberSaveable { mutableIntStateOf(-1) }
@@ -251,8 +546,18 @@ private fun IpTvRootApp(
     var liveSyncInitialized by remember { mutableStateOf(false) }
 
     fun triggerUpdateCheck(manual: Boolean) {
+        val repo = updateRepository ?: run {
+            if (manual) {
+                Toast.makeText(
+                    context,
+                    "Update service is temporarily unavailable.",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            return
+        }
         coroutineScope.launch {
-            val result = updateRepository.fetchLatestUpdate()
+            val result = repo.fetchLatestUpdate()
             result.onSuccess { info ->
                 if (info != null && AppUpdatePolicy.isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
                     availableUpdate = info
@@ -284,8 +589,9 @@ private fun IpTvRootApp(
     }
 
     LaunchedEffect(updateRepository) {
+        val repo = updateRepository ?: return@LaunchedEffect
         delay(1_200L)
-        updateRepository.observeLatestUpdate().collect { info ->
+        repo.observeLatestUpdate().collect { info ->
             if (info != null && AppUpdatePolicy.isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
                 availableUpdate = info
                 val isForced = AppUpdatePolicy.isForceUpdateRequired(BuildConfig.VERSION_CODE, info)
@@ -297,7 +603,8 @@ private fun IpTvRootApp(
     }
 
     LaunchedEffect(updateRepository) {
-        updateRepository.observeLiveSync().collect { signal ->
+        val repo = updateRepository ?: return@LaunchedEffect
+        repo.observeLiveSync().collect { signal ->
             if (signal != null && signal.syncVersion > 0L) {
                 if (!liveSyncInitialized) {
                     liveSyncInitialized = true
@@ -321,6 +628,16 @@ private fun IpTvRootApp(
     LaunchedEffect(currentUser?.uid) {
         if (currentUser != null) {
             preferences.setGuestMode(false)
+        }
+    }
+
+    LaunchedEffect(currentUser != null, guestMode) {
+        if (currentUser != null || guestMode) {
+            runCatching {
+                com.example.playback.LivePlayerSessionManager.warmUp(context.applicationContext)
+            }.onFailure { err ->
+                Log.w("MainActivity", "Deferred MediaController warm-up failed", err)
+            }
         }
     }
 

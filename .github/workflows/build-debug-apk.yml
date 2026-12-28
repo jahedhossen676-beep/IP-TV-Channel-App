@@ -117,6 +117,12 @@ jobs:
               -dname "CN=Android Debug,O=Android,C=US"
           fi
 
+      - name: Run Kotlin compilation and unit tests
+        shell: bash
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
+        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon --console=plain
+
       - name: Build Debug APK
         shell: bash
         env:

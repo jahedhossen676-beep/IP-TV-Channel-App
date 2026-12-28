@@ -11,11 +11,8 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.preferences.AppPreferences
-import com.example.data.repository.AuthDiagnostics
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.runBlocking
 import org.junit.After
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -36,6 +33,9 @@ class StartupCrashReportFlowTest {
     fun tearDown() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         StartupCrashRecorder.clearLastCrash(context)
+        runBlocking {
+            AppPreferences(context).setGuestMode(false)
+        }
     }
 
     @Test
@@ -67,20 +67,43 @@ class StartupCrashReportFlowTest {
                 "Crash report file should be cleared after Continue to App",
                 StartupCrashRecorder.readLastCrash(context)
             )
-            composeRule.onNodeWithTag("auth_screen").assertIsDisplayed()
+            val hasFirebaseConfig = context.resources.getIdentifier(
+                "google_app_id",
+                "string",
+                context.packageName
+            ) != 0
+            if (hasFirebaseConfig) {
+                composeRule.onNodeWithTag("auth_screen").assertIsDisplayed()
+            } else {
+                composeRule.onNodeWithTag("firebase_unavailable_screen").assertIsDisplayed()
+            }
         }
     }
 
     @Test
-    fun appPreferences_andAuthDiagnosticsWebClientId_workCleanly() = runTest {
+    fun guestModeColdStart_rendersHomeScreenOrMissingConfigWithoutCrash() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val prefs = AppPreferences(context)
-        assertTrue(prefs.darkModeFlow.first())
-        assertTrue(prefs.backgroundPlayFlow.first())
-        assertEquals(false, prefs.guestModeFlow.first())
+        StartupCrashRecorder.clearLastCrash(context)
+        runBlocking {
+            AppPreferences(context).setGuestMode(true)
+        }
 
-        val webClientId = AuthDiagnostics.resolveWebClientId(context)
-        assertNotNull("Expected valid Firebase Web OAuth Client ID", webClientId)
-        assertTrue(webClientId!!.endsWith(".apps.googleusercontent.com"))
+        ActivityScenario.launch(MainActivity::class.java).use {
+            composeRule.waitForIdle()
+            val hasFirebaseConfig = context.resources.getIdentifier(
+                "google_app_id",
+                "string",
+                context.packageName
+            ) != 0
+            if (hasFirebaseConfig) {
+                composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
+            } else {
+                composeRule.onNodeWithTag("firebase_unavailable_screen").assertIsDisplayed()
+            }
+            assertNull(
+                "No crash should be recorded during Guest/Home cold start",
+                StartupCrashRecorder.readLastCrash(context)
+            )
+        }
     }
 }

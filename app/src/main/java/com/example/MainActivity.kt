@@ -633,6 +633,7 @@ private fun IpTvRootApp(
 
     LaunchedEffect(currentUser != null, guestMode) {
         if (currentUser != null || guestMode) {
+            delay(1_500L)
             runCatching {
                 com.example.playback.LivePlayerSessionManager.warmUp(context.applicationContext)
             }.onFailure { err ->

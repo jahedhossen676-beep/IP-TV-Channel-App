@@ -213,10 +213,12 @@ fun IptvAppShell(
         factory = viewModelFactory {
             initializer {
                 val app = checkNotNull(this[APPLICATION_KEY])
-                val dbId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(dbId)
+                val repo = runCatching {
+                    val dbId = app.getString(R.string.firestore_database_id)
+                    FirestoreEntertainmentRepository(FirebaseFirestore.getInstance(dbId))
+                }.getOrNull()
                 EntertainmentViewModel(
-                    repository = FirestoreEntertainmentRepository(db),
+                    repository = repo,
                     currentUserId = firebaseUser.uid
                 )
             }

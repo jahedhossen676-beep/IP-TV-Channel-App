@@ -37,3 +37,7 @@
 -if class androidx.credentials.CredentialManager
 -keep class androidx.credentials.playservices.** { *; }
 -keep class com.google.android.libraries.identity.googleid.** { *; }
+
+# Preserve global Coroutines ServiceLoader crash handler
+-keep class com.example.StartupCoroutineCrashHandler { *; }
+-keep class com.example.StartupCrashRecorder { *; }

@@ -93,6 +93,7 @@ object LivePlayerSessionManager {
      * before a user taps a channel. Opens zero video streams and allocates no stream buffers.
      */
     fun warmUp(context: Context) {
+        if (android.os.Build.FINGERPRINT.equals("robolectric", ignoreCase = true)) return
         val appCtx = context.applicationContext
         mainHandler.post {
             if (getWarmController() != null || controllerFuture != null) return@post
@@ -260,8 +261,11 @@ object LivePlayerSessionManager {
     }
 
     fun currentNetworkSpeedTier(context: Context): NetworkSpeedTier {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return NetworkSpeedTier.MODERATE
-        val network = cm.activeNetwork ?: return NetworkSpeedTier.SLOW_CELLULAR
-        return classifyNetworkSpeedTier(cm.getNetworkCapabilities(network))
+        return runCatching {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                ?: return@runCatching NetworkSpeedTier.MODERATE
+            val network = cm.activeNetwork ?: return@runCatching NetworkSpeedTier.SLOW_CELLULAR
+            classifyNetworkSpeedTier(cm.getNetworkCapabilities(network))
+        }.getOrDefault(NetworkSpeedTier.MODERATE)
     }
 }

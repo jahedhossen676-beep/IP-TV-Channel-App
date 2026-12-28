@@ -96,11 +96,32 @@ jobs:
           chmod +x gradlew
           ./gradlew --version --no-daemon
 
+      - name: Restore Firebase & signing configs if provided via secrets
+        shell: bash
+        env:
+          GOOGLE_SERVICES_JSON_B64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
+          DEBUG_KEYSTORE_B64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          if [ ! -f app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
+            echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > app/google-services.json
+            test -s app/google-services.json
+            echo "Restored app/google-services.json from secret"
+          fi
+          if [ ! -f debug.keystore ] && [ -n "${DEBUG_KEYSTORE_B64:-}" ]; then
+            echo "$DEBUG_KEYSTORE_B64" | base64 -d > debug.keystore
+            test -s debug.keystore
+            echo "Restored debug.keystore from secret"
+          fi
+
       - name: Restore project debug keystore
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f debug.keystore.base64 ]; then
+          if [ -f debug.keystore ]; then
+            test -s debug.keystore
+            echo "Using restored debug.keystore"
+          elif [ -f debug.keystore.base64 ]; then
             base64 -d debug.keystore.base64 > debug.keystore
             test -s debug.keystore
             echo "Restored debug.keystore from debug.keystore.base64"

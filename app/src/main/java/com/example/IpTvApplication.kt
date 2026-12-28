@@ -12,6 +12,10 @@ import coil.ImageLoaderFactory
 import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import com.example.playback.DeviceMemoryProfile
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlin.coroutines.AbstractCoroutineContextElement
+import kotlin.coroutines.CoroutineContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -21,6 +25,9 @@ import java.util.Locale
  * Local-only crash report recorder that persists the latest uncaught exception
  * (without PII, tokens, or network upload) to app-private storage so a user can
  * view and copy the exact device stack trace on the next launch.
+ *
+ * Covers pre-onCreate / ContentProvider initialization (via attachBaseContext),
+ * Main thread crashes, background Thread crashes, and uncaught Coroutine failures.
  */
 object StartupCrashRecorder {
     private const val FILE_NAME = "last_crash_report.txt"
@@ -30,22 +37,68 @@ object StartupCrashRecorder {
     @Volatile
     private var installed = false
 
+    @Volatile
+    private var appContextRef: Context? = null
+
+    @Volatile
+    private var lastRecordedIdentity: Int = 0
+
     private var previousHandler: Thread.UncaughtExceptionHandler? = null
 
+    internal fun isInstalled(): Boolean = installed
+
+    internal fun resetForTesting() {
+        synchronized(this) {
+            if (installed) {
+                Thread.setDefaultUncaughtExceptionHandler(previousHandler)
+                previousHandler = null
+                installed = false
+                appContextRef = null
+                lastRecordedIdentity = 0
+            }
+        }
+    }
+
     fun install(context: Context) {
-        if (installed) return
         val appCtx = context.applicationContext ?: context
+        appContextRef = appCtx
+        if (installed) return
         synchronized(this) {
             if (installed) return
             val existing = Thread.getDefaultUncaughtExceptionHandler()
             previousHandler = existing
             Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
                 runCatching {
-                    saveReport(appCtx, buildReport(thread.name, throwable))
+                    recordException(appCtx, thread.name, throwable)
                 }
                 existing?.uncaughtException(thread, throwable)
             }
             installed = true
+        }
+    }
+
+    fun recordIfInstalled(threadName: String, throwable: Throwable) {
+        if (!installed) return
+        val ctx = appContextRef ?: return
+        recordException(ctx, threadName, throwable)
+    }
+
+    fun recordException(context: Context, threadName: String, throwable: Throwable) {
+        if (throwable is CancellationException) return
+        val identity = System.identityHashCode(throwable)
+        if (identity != 0 && identity == lastRecordedIdentity) return
+        lastRecordedIdentity = identity
+        val appCtx = context.applicationContext ?: context
+        saveReport(appCtx, buildReport(threadName, throwable))
+    }
+
+    fun coroutineExceptionHandler(context: Context): CoroutineExceptionHandler {
+        val appCtx = context.applicationContext ?: context
+        return CoroutineExceptionHandler { _, throwable ->
+            if (throwable is CancellationException) return@CoroutineExceptionHandler
+            runCatching {
+                recordException(appCtx, Thread.currentThread().name, throwable)
+            }
         }
     }
 
@@ -91,33 +144,46 @@ object StartupCrashRecorder {
         .trim()
         .take(300)
 
-    internal fun reportFile(context: Context): File = File(context.filesDir, FILE_NAME)
+    internal fun reportFile(context: Context): File? {
+        val baseDir = runCatching { context.filesDir ?: context.cacheDir }.getOrNull() ?: return null
+        return File(baseDir, FILE_NAME)
+    }
 
     internal fun saveReport(context: Context, report: String) {
-        val file = reportFile(context)
+        val file = reportFile(context) ?: return
         file.parentFile?.mkdirs()
         file.writeText(report.take(MAX_REPORT_CHARS), Charsets.UTF_8)
     }
 
     fun readLastCrash(context: Context): String? = runCatching {
-        val file = reportFile(context)
+        val file = reportFile(context) ?: return@runCatching null
         if (!file.exists()) null
         else file.readText(Charsets.UTF_8).trim().takeIf { it.isNotBlank() }
     }.getOrNull()
 
     fun clearLastCrash(context: Context) {
         runCatching {
-            val file = reportFile(context)
+            val file = reportFile(context) ?: return@runCatching
             if (file.exists()) file.delete()
         }
     }
 }
 
 /**
- * Application entry point configuring crash recording, Coil image caching, RAM-tier memory bounds,
- * and OS memory-pressure trimming so budget and 4GB RAM Android devices stay responsive without hanging.
+ * Application entry point configuring pre-onCreate crash recording, Coil image caching,
+ * RAM-tier memory bounds, and OS memory-pressure trimming so budget and 4GB RAM Android
+ * devices stay responsive without crashing or hanging.
  */
 class IpTvApplication : Application(), ImageLoaderFactory {
+
+    override fun attachBaseContext(base: Context) {
+        super.attachBaseContext(base)
+        runCatching {
+            StartupCrashRecorder.install(this)
+        }.onFailure { err ->
+            Log.w("IpTvApplication", "Pre-onCreate StartupCrashRecorder setup skipped", err)
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -177,6 +243,23 @@ class IpTvApplication : Application(), ImageLoaderFactory {
         super.onLowMemory()
         runCatching {
             Coil.imageLoader(this).memoryCache?.clear()
+        }
+    }
+}
+
+/**
+ * Global Kotlin Coroutines ServiceLoader exception handler loaded automatically by
+ * `kotlinx.coroutines` so uncaught exceptions inside any coroutine (UI, ViewModel,
+ * IO, or Default dispatcher) are persisted by StartupCrashRecorder even on OEM ROMs
+ * that alter ThreadGroup exception routing.
+ */
+class StartupCoroutineCrashHandler :
+    AbstractCoroutineContextElement(CoroutineExceptionHandler),
+    CoroutineExceptionHandler {
+    override fun handleException(context: CoroutineContext, exception: Throwable) {
+        if (exception is CancellationException) return
+        runCatching {
+            StartupCrashRecorder.recordIfInstalled(Thread.currentThread().name, exception)
         }
     }
 }

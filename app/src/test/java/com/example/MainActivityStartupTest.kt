@@ -34,10 +34,17 @@ class MainActivityStartupTest {
         composeRule.waitForIdle()
         val activity = composeRule.activity
         assertNotNull("MainActivity instance should be created", activity)
-        assertTrue(
-            "FirebaseApp should be initialized in workspace build",
-            FirebaseApp.getApps(activity).isNotEmpty()
-        )
+        val hasFirebaseConfig = activity.resources.getIdentifier(
+            "google_app_id",
+            "string",
+            activity.packageName
+        ) != 0
+        if (hasFirebaseConfig) {
+            assertTrue(
+                "FirebaseApp should be initialized when google-services config is present",
+                FirebaseApp.getApps(activity).isNotEmpty()
+            )
+        }
         val authScreenNodes = composeRule.onAllNodes(
             hasTestTag("auth_screen"),
             useUnmergedTree = true
@@ -53,14 +60,25 @@ class MainActivityStartupTest {
         if (authScreenNodes.isNotEmpty()) {
             composeRule.onNodeWithTag("auth_screen").assertIsDisplayed()
             composeRule.onNodeWithText("IP TV Channel").assertIsDisplayed()
+        } else {
+            composeRule.onNodeWithTag("firebase_unavailable_screen").assertIsDisplayed()
         }
     }
 
     @Test
     fun configureAppCheck_andEnsureFirebaseInitialized_doNotThrow() {
         val context = ApplicationProvider.getApplicationContext<Context>()
+        val hasFirebaseConfig = context.resources.getIdentifier(
+            "google_app_id",
+            "string",
+            context.packageName
+        ) != 0
         val ready = ensureFirebaseInitialized(context)
-        assertTrue("Expected ensureFirebaseInitialized to succeed with workspace config", ready)
+        if (hasFirebaseConfig) {
+            assertTrue("Expected ensureFirebaseInitialized to succeed with workspace config", ready)
+        } else {
+            assertFalse("Expected ensureFirebaseInitialized to return false safely without google-services.json", ready)
+        }
         configureAppCheck(context, null)
     }
 

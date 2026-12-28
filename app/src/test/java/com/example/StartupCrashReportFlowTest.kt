@@ -3,6 +3,7 @@ package com.example
 import android.content.ClipboardManager
 import android.content.Context
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -16,6 +17,7 @@ import org.junit.After
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -28,6 +30,15 @@ class StartupCrashReportFlowTest {
 
     @get:Rule
     val composeRule = createEmptyComposeRule()
+
+    @Before
+    fun setUp() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        StartupCrashRecorder.clearLastCrash(context)
+        runBlocking {
+            AppPreferences(context).setGuestMode(false)
+        }
+    }
 
     @After
     fun tearDown() {
@@ -89,17 +100,18 @@ class StartupCrashReportFlowTest {
         }
 
         ActivityScenario.launch(MainActivity::class.java).use {
-            composeRule.waitForIdle()
             val hasFirebaseConfig = context.resources.getIdentifier(
                 "google_app_id",
                 "string",
                 context.packageName
             ) != 0
-            if (hasFirebaseConfig) {
-                composeRule.onNodeWithTag("home_screen").assertIsDisplayed()
-            } else {
-                composeRule.onNodeWithTag("firebase_unavailable_screen").assertIsDisplayed()
+            val expectedTag = if (hasFirebaseConfig) "home_screen" else "firebase_unavailable_screen"
+            composeRule.waitUntil(timeoutMillis = 5_000L) {
+                composeRule.onAllNodes(hasTestTag(expectedTag), useUnmergedTree = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
             }
+            composeRule.onNodeWithTag(expectedTag).assertIsDisplayed()
             assertNull(
                 "No crash should be recorded during Guest/Home cold start",
                 StartupCrashRecorder.readLastCrash(context)

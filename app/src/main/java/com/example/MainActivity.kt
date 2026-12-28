@@ -326,7 +326,7 @@ private fun FirebaseUnavailableScreen(
                     textAlign = TextAlign.Center
                 )
                 Text(
-                    text = "Firebase could not initialize because this build is missing its configuration file (app/google-services.json).",
+                    text = "Firebase could not initialize because this APK was built without app/google-services.json (or GitHub Secret GOOGLE_SERVICES_JSON_BASE64).",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MutedSlate,
                     textAlign = TextAlign.Center

@@ -104,12 +104,49 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
-            echo "$GOOGLE_SERVICES_JSON_B64" | base64 -d > app/google-services.json
+            python3 - <<'PY'
+          import base64, json, os, sys
+
+          raw = os.environ.get("GOOGLE_SERVICES_JSON_B64", "").strip()
+          if not raw:
+              sys.exit(0)
+
+          if raw.startswith("{"):
+              decoded_bytes = raw.encode("utf-8")
+          else:
+              compact = "".join(raw.split())
+              pad = (-len(compact)) % 4
+              if pad:
+                  compact += "=" * pad
+              decoded_bytes = base64.b64decode(compact)
+
+          doc = json.loads(decoded_bytes.decode("utf-8"))
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              for c in doc.get("client", [])
+          ]
+          if "com.aistudio.iptvchannel.rxkwzp" not in pkgs:
+              print("ERROR: GOOGLE_SERVICES_JSON_BASE64 does not contain package com.aistudio.iptvchannel.rxkwzp", file=sys.stderr)
+              sys.exit(1)
+
+          with open("app/google-services.json", "wb") as f:
+              f.write(decoded_bytes)
+          print("Restored and verified app/google-services.json for com.aistudio.iptvchannel.rxkwzp")
+          PY
             test -s app/google-services.json
-            echo "Restored app/google-services.json from secret"
           fi
+
           if [ ! -f debug.keystore ] && [ -n "${DEBUG_KEYSTORE_B64:-}" ]; then
-            echo "$DEBUG_KEYSTORE_B64" | base64 -d > debug.keystore
+            python3 - <<'PY'
+          import base64, os, sys
+          raw = "".join(os.environ.get("DEBUG_KEYSTORE_B64", "").split())
+          if raw:
+              pad = (-len(raw)) % 4
+              if pad:
+                  raw += "=" * pad
+              with open("debug.keystore", "wb") as f:
+                  f.write(base64.b64decode(raw))
+          PY
             test -s debug.keystore
             echo "Restored debug.keystore from secret"
           fi
@@ -152,11 +189,43 @@ jobs:
           if-no-files-found: ignore
           path: app/build/reports/tests/testDebugUnitTest/
 
+      - name: Verify Firebase configuration before APK build
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s app/google-services.json ]; then
+            echo "ERROR: app/google-services.json is missing for this GitHub Actions APK build."
+            echo "Without app/google-services.json, the installed APK will show 'Startup Configuration Missing' and Firebase/Google Sign-In cannot initialize."
+            echo "Fix: Add repository secret GOOGLE_SERVICES_JSON_BASE64 in GitHub Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, sys
+          doc = json.load(open("app/google-services.json", "r", encoding="utf-8"))
+          pkgs = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
+              for c in doc.get("client", [])
+          ]
+          assert "com.aistudio.iptvchannel.rxkwzp" in pkgs, f"Unexpected packages in google-services.json: {pkgs}"
+          print("Verified app/google-services.json matches com.aistudio.iptvchannel.rxkwzp")
+          PY
+
       - name: Build Debug APK
         shell: bash
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
         run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
+
+      - name: Verify Firebase resources in built APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          GS_VALUES=$(find app/build/generated/res/processDebugGoogleServices -name values.xml | head -n 1 || true)
+          if [ -z "$GS_VALUES" ] || ! grep -q 'name="google_app_id"' "$GS_VALUES" || ! grep -q 'name="default_web_client_id"' "$GS_VALUES"; then
+            echo "ERROR: Google Services resources (google_app_id / default_web_client_id) were not generated into the APK."
+            exit 1
+          fi
+          echo "Verified Firebase resources generated into Debug APK build ($GS_VALUES)."
 
       - name: Extract version info and SHA-256
         id: meta

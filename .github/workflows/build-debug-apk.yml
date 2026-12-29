@@ -105,25 +105,92 @@ jobs:
           set -euo pipefail
           if [ ! -f app/google-services.json ] && [ -n "${GOOGLE_SERVICES_JSON_B64:-}" ]; then
             python3 - <<'PY'
-          import base64, json, os, sys
+          import base64, binascii, json, os, re, sys
 
-          raw = os.environ.get("GOOGLE_SERVICES_JSON_B64", "").strip()
+          raw = os.environ.get("GOOGLE_SERVICES_JSON_B64", "")
+          # Remove BOM and zero-width characters often introduced by mobile copy/paste
+          for ch in ("\ufeff", "\u200b", "\u200c", "\u200d", "\u00a0"):
+              raw = raw.replace(ch, " " if ch == "\u00a0" else "")
+          raw = raw.strip()
+
           if not raw:
+              print("GOOGLE_SERVICES_JSON_BASE64 is empty after trimming; skipping restore.")
               sys.exit(0)
 
-          if raw.startswith("{"):
-              decoded_bytes = raw.encode("utf-8")
-          else:
-              compact = "".join(raw.split())
-              pad = (-len(compact)) % 4
-              if pad:
-                  compact += "=" * pad
-              decoded_bytes = base64.b64decode(compact)
+          def extract_valid_google_services(text):
+              candidates = [text]
+              if (text.startswith('"') and text.endswith('"')) or (text.startswith("'") and text.endswith("'")):
+                  inner = text[1:-1].strip()
+                  candidates.append(inner)
+                  if '\\"' in inner:
+                      candidates.append(inner.replace('\\"', '"').replace("\\n", "\n"))
+              if '\\"' in text and not text.lstrip().startswith("{"):
+                  candidates.append(text.replace('\\"', '"').replace("\\n", "\n"))
+              if '"project_info"' in text and not text.lstrip().startswith("{"):
+                  candidates.append("{\n" + text.lstrip().rstrip(",") + "\n}")
+                  candidates.append("{\n" + text.lstrip().rstrip(","))
+              first_brace = text.find("{")
+              last_brace = text.rfind("}")
+              if first_brace != -1 and last_brace > first_brace:
+                  candidates.append(text[first_brace:last_brace + 1])
 
-          doc = json.loads(decoded_bytes.decode("utf-8"))
+              for candidate in candidates:
+                  try:
+                      doc = json.loads(candidate)
+                  except Exception:
+                      continue
+                  if isinstance(doc, dict) and "project_info" in doc and "client" in doc:
+                      return candidate.encode("utf-8"), doc
+              return None, None
+
+          decoded_bytes, doc = extract_valid_google_services(raw)
+
+          if doc is None:
+              compact = "".join(raw.split())
+              # Support URL-safe Base64 as well as standard Base64
+              compact = compact.replace("-", "+").replace("_", "/")
+              b64_body = compact.rstrip("=")
+
+              if not b64_body:
+                  print("ERROR: GOOGLE_SERVICES_JSON_BASE64 contains no decodable content.", file=sys.stderr)
+                  sys.exit(1)
+
+              if not re.fullmatch(r"[A-Za-z0-9+/]+", b64_body):
+                  print(
+                      "ERROR: GOOGLE_SERVICES_JSON_BASE64 is neither valid complete JSON nor valid Base64 "
+                      "(contains unexpected characters or incomplete JSON braces). "
+                      "Please re-copy the entire app/google-services.json file (starting with '{' and ending with '}').",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              if len(b64_body) % 4 == 1:
+                  print(
+                      "ERROR: GOOGLE_SERVICES_JSON_BASE64 appears truncated (invalid Base64 length mod 4 == 1). "
+                      "Please re-copy the full Base64 string or full app/google-services.json JSON.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
+              pad = (-len(b64_body)) % 4
+              padded = b64_body + ("=" * pad)
+              try:
+                  decoded_bytes = base64.b64decode(padded, validate=True)
+                  decoded_text = decoded_bytes.decode("utf-8").lstrip("\ufeff").strip()
+                  doc = json.loads(decoded_text)
+                  decoded_bytes = decoded_text.encode("utf-8")
+              except (binascii.Error, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                  print(
+                      f"ERROR: Failed to decode GOOGLE_SERVICES_JSON_BASE64 cleanly ({type(exc).__name__}). "
+                      "Please verify the secret contains the full app/google-services.json or valid Base64.",
+                      file=sys.stderr,
+                  )
+                  sys.exit(1)
+
           pkgs = [
               c.get("client_info", {}).get("android_client_info", {}).get("package_name", "")
               for c in doc.get("client", [])
+              if isinstance(c, dict)
           ]
           if "com.aistudio.iptvchannel.rxkwzp" not in pkgs:
               print("ERROR: GOOGLE_SERVICES_JSON_BASE64 does not contain package com.aistudio.iptvchannel.rxkwzp", file=sys.stderr)
@@ -138,32 +205,61 @@ jobs:
 
           if [ ! -f debug.keystore ] && [ -n "${DEBUG_KEYSTORE_B64:-}" ]; then
             python3 - <<'PY'
-          import base64, os, sys
-          raw = "".join(os.environ.get("DEBUG_KEYSTORE_B64", "").split())
-          if raw:
-              pad = (-len(raw)) % 4
-              if pad:
-                  raw += "=" * pad
-              with open("debug.keystore", "wb") as f:
-                  f.write(base64.b64decode(raw))
+          import base64, binascii, os, re
+
+          raw = os.environ.get("DEBUG_KEYSTORE_B64", "")
+          for ch in ("\ufeff", "\u200b", "\u200c", "\u200d", "\u00a0"):
+              raw = raw.replace(ch, "")
+          compact = "".join(raw.split()).replace("-", "+").replace("_", "/")
+          b64_body = compact.rstrip("=")
+
+          if not b64_body:
+              print("DEBUG_KEYSTORE_BASE64 is empty; continuing with fallback debug keystore.")
+          elif not re.fullmatch(r"[A-Za-z0-9+/]+", b64_body) or len(b64_body) % 4 == 1:
+              print("WARNING: DEBUG_KEYSTORE_BASE64 is invalid/incomplete; falling back to temporary debug keystore.")
+          else:
+              padded = b64_body + ("=" * ((-len(b64_body)) % 4))
+              try:
+                  keystore_bytes = base64.b64decode(padded, validate=True)
+                  if keystore_bytes:
+                      with open("debug.keystore", "wb") as f:
+                          f.write(keystore_bytes)
+                      print("Restored debug.keystore from DEBUG_KEYSTORE_BASE64 secret")
+                  else:
+                      print("WARNING: DEBUG_KEYSTORE_BASE64 decoded to empty; falling back to temporary debug keystore.")
+              except (binascii.Error, ValueError):
+                  print("WARNING: Could not decode DEBUG_KEYSTORE_BASE64; falling back to temporary debug keystore.")
           PY
-            test -s debug.keystore
-            echo "Restored debug.keystore from secret"
+          else
+            echo "DEBUG_KEYSTORE_BASE64 not provided; will use fallback debug keystore for Debug APK."
           fi
 
       - name: Restore project debug keystore
         shell: bash
         run: |
           set -euo pipefail
-          if [ -f debug.keystore ]; then
-            test -s debug.keystore
+          if [ -s debug.keystore ]; then
             echo "Using restored debug.keystore"
-          elif [ -f debug.keystore.base64 ]; then
-            base64 -d debug.keystore.base64 > debug.keystore
-            test -s debug.keystore
-            echo "Restored debug.keystore from debug.keystore.base64"
-          else
-            echo "WARNING: debug.keystore.base64 not found; generating a temporary debug keystore"
+          elif [ -s debug.keystore.base64 ]; then
+            python3 - <<'PY'
+          import base64, binascii, re
+          raw = open("debug.keystore.base64", "r", encoding="utf-8", errors="ignore").read()
+          compact = "".join(raw.split()).replace("-", "+").replace("_", "/").rstrip("=")
+          if re.fullmatch(r"[A-Za-z0-9+/]+", compact) and len(compact) % 4 != 1:
+              padded = compact + ("=" * ((-len(compact)) % 4))
+              try:
+                  data = base64.b64decode(padded, validate=True)
+                  if data:
+                      open("debug.keystore", "wb").write(data)
+                      print("Restored debug.keystore from debug.keystore.base64")
+              except (binascii.Error, ValueError):
+                  pass
+          PY
+          fi
+
+          if [ ! -s debug.keystore ]; then
+            rm -f debug.keystore
+            echo "Generating temporary debug keystore for Debug APK build..."
             keytool -genkeypair -v \
               -keystore debug.keystore \
               -storepass android \

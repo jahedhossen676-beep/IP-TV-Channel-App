@@ -267,6 +267,7 @@ fun CountryDetailScreen(
                 ch.language.contains(searchQuery, ignoreCase = true) ||
                 ch.networkType.contains(searchQuery, ignoreCase = true) ||
                 ch.granularStatusLabel().contains(searchQuery, ignoreCase = true) ||
+                ch.diagnosticStatusLabel(runtimeStatuses[ch.id]?.name).contains(searchQuery, ignoreCase = true) ||
                 resolved.labelEn.contains(searchQuery, ignoreCase = true)
             matchCat && matchLang && matchStatus && matchStrict && matchQuery
         }.sortedWith(
@@ -312,10 +313,16 @@ fun CountryDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
                         Text(text = country.flagEmoji, style = MaterialTheme.typography.titleLarge)
-                        Column {
-                            Text(text = country.name, style = MaterialTheme.typography.titleLarge)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = country.bilingualDisplayName(),
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                            )
                             Text(
                                 text = buildString {
+                                    if (country.code.isNotBlank()) append("${country.code.uppercase()} • ")
                                     val totalKnown = maxOf(
                                         countryServerStats?.totalCount ?: 0L,
                                         remoteState?.totalServerRecords ?: 0L,
@@ -326,10 +333,12 @@ fun CountryDetailScreen(
                                     } else {
                                         append("${countryChannels.size} Channels")
                                     }
-                                    append(" • $workingTotal Working Live")
+                                    append(" • $workingTotal Live")
                                 },
                                 style = MaterialTheme.typography.labelMedium,
-                                color = ElectricBlueBright
+                                color = ElectricBlueBright,
+                                maxLines = 1,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
                     }
@@ -379,17 +388,27 @@ fun CountryDetailScreen(
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         Text(text = country.flagEmoji, style = MaterialTheme.typography.displaySmall)
-                        Column(modifier = Modifier.weight(1f)) {
+                        Column(
+                            modifier = Modifier.weight(1f),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
                             Text(
-                                text = if (isBangladesh) "${country.name} • বাংলাদেশ বিশেষ বিভাগ"
-                                else if (isIndia) "${country.name} • Multi-Language Hub"
-                                else if (country.nativeName.isNotBlank() && country.nativeName != country.name) {
-                                    "${country.name} (${country.nativeName})"
-                                } else country.name,
-                                style = MaterialTheme.typography.titleLarge
+                                text = country.bilingualDisplayName(),
+                                style = MaterialTheme.typography.titleLarge,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                             Text(
                                 text = buildString {
+                                    if (country.code.isNotBlank()) append("${country.code.uppercase()} • ")
+                                    when {
+                                        isBangladesh -> append("বিশেষ বিভাগ • ")
+                                        isIndia -> append("Multi-Language Hub • ")
+                                        country.nativeName.isNotBlank() &&
+                                            !country.nativeName.equals(country.name, ignoreCase = true) &&
+                                            country.nativeName != country.effectiveBengaliName() ->
+                                            append("${country.nativeName} • ")
+                                    }
                                     append("${country.region} • $workingTotal Playable")
                                     if (confirmedPlayingTotal > 0) append(" ($confirmedPlayingTotal Live)")
                                     if (authTotal > 0) append(" • $authTotal Auth/Portal")
@@ -397,7 +416,9 @@ fun CountryDetailScreen(
                                     if (unverifiedTotal > 0) append(" • $unverifiedTotal Unverified")
                                 },
                                 style = MaterialTheme.typography.bodyMedium,
-                                color = ElectricBlueBright
+                                color = ElectricBlueBright,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
                             )
                         }
                     }

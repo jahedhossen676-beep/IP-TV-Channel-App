@@ -2,6 +2,12 @@ package com.example.playback
 
 import androidx.media3.common.C
 import androidx.media3.common.TrackSelectionParameters
+import com.example.settings.AppUserSettings
+import com.example.settings.AspectRatioMode
+import com.example.settings.BufferProfile
+import com.example.settings.PlaybackEngineMode
+import com.example.settings.PlayerDecoderPreference
+import com.example.settings.ScreenOrientationPref
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -88,11 +94,20 @@ object PlaybackQuality {
             pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") || fmt == "MP4" -> "video/mp4"
             pathOnly.endsWith(".webm") -> "video/webm"
             pathOnly.endsWith(".mkv") -> "video/x-matroska"
-            fmt == "MPEG-TS" || fmt == "OTHER" || pathOnly.contains("/rtp/") || pathOnly.endsWith(".ts") -> null
+            fmt == "MPEG-TS" || fmt == "OTHER" || fmt == "FLV" ||
+                pathOnly.contains("/rtp/") ||
+                pathOnly.contains("/stream/channelid/") ||
+                pathOnly.contains("/stream/service/") ||
+                pathOnly.endsWith(".ts") ||
+                pathOnly.endsWith(".flv") ||
+                pathOnly.contains(".ism/") ||
+                pathOnly.endsWith(".ism") -> null
             pathOnly.contains(".m3u8") ||
                 cleanUrl.contains("format=m3u8") ||
-                cleanUrl.contains(".m3u8") ||
-                fmt == "HLS" -> "application/x-mpegURL"
+                cleanUrl.contains("type=m3u8") ||
+                cleanUrl.contains("output=hls") -> "application/x-mpegURL"
+            // Extensionless URLs (redirects like jmp2.uk/stvp-*, TVHeadend, dynamic CDNs)
+            // should be auto-sniffed instead of forcing HlsMediaSource.
             else -> null
         }
     }
@@ -107,8 +122,18 @@ object PlaybackQuality {
             pathOnly.endsWith(".mp4") || pathOnly.endsWith(".m4v") || fmt == "MP4" -> "MP4"
             pathOnly.endsWith(".webm") -> "WEBM"
             pathOnly.endsWith(".mkv") -> "MKV"
-            fmt == "MPEG-TS" || fmt == "OTHER" || pathOnly.contains("/rtp/") || pathOnly.endsWith(".ts") -> "MPEG-TS"
-            else -> "HLS"
+            pathOnly.endsWith(".flv") || fmt == "FLV" -> "FLV"
+            pathOnly.contains(".ism/") || pathOnly.endsWith(".ism") -> "SmoothStream"
+            fmt == "MPEG-TS" || fmt == "OTHER" ||
+                pathOnly.contains("/rtp/") ||
+                pathOnly.contains("/stream/channelid/") ||
+                pathOnly.contains("/stream/service/") ||
+                pathOnly.endsWith(".ts") -> "MPEG-TS"
+            pathOnly.contains(".m3u8") ||
+                cleanUrl.contains("format=m3u8") ||
+                cleanUrl.contains("type=m3u8") ||
+                cleanUrl.contains("output=hls") -> "HLS"
+            else -> "AUTO"
         }
     }
 
@@ -148,7 +173,7 @@ object PlaybackQuality {
         return when (errorCode) {
             2002 -> "স্ট্রিম সার্ভারের সাথে সংযোগ টাইমআউট হয়েছে (Network Timeout)। ইন্টারনেট গতি পরীক্ষা করে 'Reconnect' চাপুন।"
             2001 -> "স্ট্রিম সার্ভারের সাথে সংযোগ স্থাপন করা যায়নি (Network Connection Failed)। 'Reconnect' চাপুন।"
-            3001, 3002, 3004 -> "এই চ্যানেলের কনটেইনার বা এনকোডিং ফরম্যাট সমর্থিত নয় (Unsupported Format: $errorCodeName)।"
+            3001, 3002, 3003, 3004 -> "এই চ্যানেলের কনটেইনার বা এনকোডিং ফরম্যাট সমর্থিত নয় (Unsupported Format: $errorCodeName)।"
             4001, 4003, 4004 -> "ডিভাইসের হার্ডওয়্যার ভিডিও ডিকোডারে ত্রুটি হয়েছে (Decoder Error: $errorCodeName)।"
             else -> "লাইভ স্ট্রিম চালু করা যাচ্ছে না ($errorCodeName)। পুনরায় চেষ্টা করুন অথবা পরের চ্যানেল দেখুন।"
         }
@@ -259,6 +284,43 @@ object PlaybackRuntimeState {
 
     fun shouldAutoEnterPip(): Boolean =
         backgroundPlayEnabled && isPlayerScreenActive && isPlayingLive
+
+    data class LivePlaybackPreferences(
+        val playbackEngineMode: PlaybackEngineMode = PlaybackEngineMode.EXOPLAYER_HYBRID,
+        val autoPlayEnabled: Boolean = true,
+        val autoFullscreen: Boolean = false,
+        val screenOrientationPref: ScreenOrientationPref = ScreenOrientationPref.AUTO_ROTATE,
+        val keepScreenOn: Boolean = true,
+        val decoderPreference: PlayerDecoderPreference = PlayerDecoderPreference.AUTO,
+        val bufferProfile: BufferProfile = BufferProfile.BALANCED,
+        val defaultAspectRatio: AspectRatioMode = AspectRatioMode.FIT,
+        val subtitlesEnabled: Boolean = true,
+        val preferredAudioLanguage: String = "",
+        val playerGesturesEnabled: Boolean = true,
+        val autoRetryPlayback: Boolean = true,
+        val connectionTimeoutSeconds: Int = 10
+    )
+
+    private val _livePlaybackPrefs = MutableStateFlow(LivePlaybackPreferences())
+    val livePlaybackPrefs: StateFlow<LivePlaybackPreferences> = _livePlaybackPrefs.asStateFlow()
+
+    fun updateFromSettings(settings: AppUserSettings) {
+        _livePlaybackPrefs.value = LivePlaybackPreferences(
+            playbackEngineMode = settings.playbackEngineMode,
+            autoPlayEnabled = settings.autoPlayEnabled,
+            autoFullscreen = settings.autoFullscreen,
+            screenOrientationPref = settings.screenOrientationPref,
+            keepScreenOn = settings.keepScreenOn,
+            decoderPreference = settings.decoderPreference,
+            bufferProfile = settings.bufferProfile,
+            defaultAspectRatio = settings.defaultAspectRatio,
+            subtitlesEnabled = settings.subtitlesEnabled,
+            preferredAudioLanguage = settings.preferredAudioLanguage,
+            playerGesturesEnabled = settings.playerGesturesEnabled,
+            autoRetryPlayback = settings.autoRetryPlayback,
+            connectionTimeoutSeconds = settings.connectionTimeoutSeconds
+        )
+    }
 }
 
 data class DeviceVideoCapability(
@@ -344,6 +406,7 @@ object Media3TrackInspector {
         else -> "Auto"
     }
 
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
     fun extractVideoTrackOptions(
         tracks: androidx.media3.common.Tracks,
         maxDeviceHeight: Int = PlaybackQuality.MAX_8K_HEIGHT

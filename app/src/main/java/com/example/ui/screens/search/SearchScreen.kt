@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -35,6 +36,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -67,9 +69,7 @@ import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.LivePulseRed
 import com.example.ui.theme.SoftPurple
-import com.example.data.model.EntertainmentDomainHelpers
-import com.example.data.seed.BundledEntertainmentCatalog
-import com.example.ui.screens.entertainment.MediaPosterCard
+import com.example.data.seed.WorldCountriesCatalog
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -85,8 +85,7 @@ fun SearchScreen(
     explorerState: ChannelExplorerUiState? = null,
     onUpdateFilter: ((ChannelExplorerFilter) -> Unit)? = null,
     onLoadNextPage: (() -> Unit)? = null,
-    onRefresh: (() -> Unit)? = null,
-    onOpenMediaDetail: ((String) -> Unit)? = null
+    onRefresh: (() -> Unit)? = null
 ) {
     var query by rememberSaveable { mutableStateOf("") }
     var debouncedQuery by rememberSaveable { mutableStateOf("") }
@@ -115,30 +114,38 @@ fun SearchScreen(
 
     LaunchedEffect(
         debouncedQuery, selectedCategory, selectedLanguage, selectedCountry,
-        selectedPlaybackType, selectedAccessType, activeStrictStatus, liveOnly
+        selectedPlaybackType, selectedAccessType, activeStrictStatus, liveOnly, selectedScope
     ) {
         if (onUpdateFilter != null) {
             val cc = if (selectedCountry == "All") "" else {
                 countriesList.firstOrNull {
-                    it.name.equals(selectedCountry, true) || it.code.equals(selectedCountry, true)
+                    it.name.equals(selectedCountry, true) ||
+                        it.effectiveBengaliName().equals(selectedCountry, true) ||
+                        it.code.equals(selectedCountry, true)
+                }?.code ?: WorldCountriesCatalog.allCountries.firstOrNull {
+                    it.name.equals(selectedCountry, true) ||
+                        it.effectiveBengaliName().equals(selectedCountry, true) ||
+                        it.code.equals(selectedCountry, true)
                 }?.code ?: allChannels.firstOrNull {
                     it.countryName.equals(selectedCountry, true) || it.countryCode.equals(selectedCountry, true)
                 }?.countryCode.orEmpty()
             }
-            val effectiveStatus = if (liveOnly && activeStrictStatus == ChannelStatusFilter.ALL) {
-                ChannelStatusFilter.VERIFIED_WORKING
-            } else {
-                activeStrictStatus
+            val effectiveLanguage = when {
+                selectedLanguage != "All" -> selectedLanguage
+                selectedScope == "Hindi" -> "Hindi"
+                selectedScope == "Bengali" -> "Bengali"
+                else -> selectedLanguage
             }
             onUpdateFilter(
                 ChannelExplorerFilter(
                     nameQuery = debouncedQuery,
                     countryCode = cc,
                     category = selectedCategory,
-                    language = selectedLanguage,
+                    language = effectiveLanguage,
                     playbackType = selectedPlaybackType,
                     accessType = selectedAccessType,
-                    statusFilter = effectiveStatus
+                    statusFilter = activeStrictStatus,
+                    liveOnly = liveOnly
                 )
             )
         }
@@ -154,67 +161,28 @@ fun SearchScreen(
     val countries = remember(allChannels, countriesList) {
         if (countriesList.isNotEmpty()) {
             val popular = listOf("Bangladesh", "India", "Pakistan", "United Kingdom", "United States", "Canada", "Australia", "Germany", "France", "Japan", "Saudi Arabia", "UAE")
-            (listOf("All") + popular + countriesList.map { it.name }.sorted()).distinct()
+            val byName = countriesList.associateBy { it.name.lowercase() }
+            val orderedNames = (popular + countriesList.map { it.name }.sorted()).distinct()
+            listOf("All" to "All") + orderedNames.map { name ->
+                val c = byName[name.lowercase()]
+                val label = if (c != null) "${c.flagEmoji} ${c.bilingualDisplayName()}" else name
+                name to label
+            }
         } else {
-            listOf("All") + allChannels.map { it.countryName.ifBlank { it.countryCode } }.filter { it.isNotBlank() }.distinct().sorted()
+            val names = allChannels.map { it.countryName.ifBlank { it.countryCode } }.filter { it.isNotBlank() }.distinct().sorted()
+            listOf("All" to "All") + names.map { it to it }
         }
     }
     val playbackTypes = listOf("All", "Direct Stream (HLS)", "YouTube Live", "Directory Only")
     val accessTypes = listOf("All", "Verified Live", "Free Channels", "Paid / Subscription")
-    val searchScopes = listOf(
-        "All", "Live TV", "Movies", "Cartoons & Anime", "Anime", "Web Series",
-        "Hindi Dubbed", "Bengali Dubbed", "Bengali", "Tamil", "Telugu", "Malayalam", "Korean", "Turkish"
-    )
-
-    val vodResults = remember(selectedScope, debouncedQuery, selectedLanguage, selectedCountry, liveOnly) {
-        if (selectedScope == "Live TV" || liveOnly) {
-            emptyList()
-        } else {
-            val q = debouncedQuery.trim()
-            BundledEntertainmentCatalog.allMedia.filter { item ->
-                val matchScope = when (selectedScope) {
-                    "All" -> true
-                    "Movies" -> item.contentType.equals("movie", ignoreCase = true)
-                    "Cartoons & Anime" -> item.contentType.equals("cartoon", ignoreCase = true) ||
-                        item.contentType.equals("anime", ignoreCase = true)
-                    "Anime" -> item.contentType.equals("anime", ignoreCase = true) ||
-                        item.subCategory.contains("Anime", ignoreCase = true) ||
-                        item.genre.contains("Anime", ignoreCase = true)
-                    "Web Series" -> item.contentType.equals("series", ignoreCase = true)
-                    "Hindi Dubbed", "Bengali Dubbed", "Bengali", "Tamil", "Telugu", "Malayalam", "Korean", "Turkish" ->
-                        EntertainmentDomainHelpers.matchesSubCategory(item, selectedScope) ||
-                            item.language.equals(selectedScope, ignoreCase = true) ||
-                            item.availableAudioTracks.any { it.contains(selectedScope, ignoreCase = true) }
-                    else -> true
-                }
-                val matchLang = selectedLanguage == "All" ||
-                    item.language.equals(selectedLanguage, ignoreCase = true) ||
-                    item.availableAudioTracks.any { it.equals(selectedLanguage, ignoreCase = true) }
-                val matchCountry = selectedCountry == "All" ||
-                    EntertainmentDomainHelpers.countryMatches(item.country, selectedCountry)
-                val matchQuery = q.isEmpty() ||
-                    item.displayTitle.contains(q, ignoreCase = true) ||
-                    item.originalTitle.contains(q, ignoreCase = true) ||
-                    item.genre.contains(q, ignoreCase = true) ||
-                    item.subCategory.contains(q, ignoreCase = true) ||
-                    item.language.contains(q, ignoreCase = true) ||
-                    item.releaseYear.toString() == q ||
-                    item.availableAudioTracks.any { it.contains(q, ignoreCase = true) } ||
-                    item.director.contains(q, ignoreCase = true) ||
-                    item.cast.any { it.contains(q, ignoreCase = true) }
-                matchScope && matchLang && matchCountry && matchQuery
-            }
-        }
-    }
+    val searchScopes = listOf("All", "Live TV", "Bengali", "Hindi")
 
     val remoteState = explorerState
     val results = remember(
         allChannels, remoteState, useServerSearch, debouncedQuery, selectedCategory, selectedLanguage,
         selectedCountry, selectedPlaybackType, selectedAccessType, activeStrictStatus, liveOnly, selectedScope
     ) {
-        if (selectedScope in listOf("Movies", "Cartoons & Anime", "Anime", "Web Series", "Bengali Dubbed", "Tamil", "Telugu", "Malayalam", "Korean", "Turkish")) {
-            emptyList()
-        } else if (useServerSearch && remoteState.items.isNotEmpty()) {
+        if (useServerSearch && remoteState.items.isNotEmpty()) {
             remoteState.items
         } else {
             val q = debouncedQuery.trim()
@@ -232,7 +200,7 @@ fun SearchScreen(
                     else -> ch.category.equals(selectedCategory, ignoreCase = true)
                 }
                 val matchScopeExtra = when (selectedScope) {
-                    "Hindi Dubbed" -> ch.language.equals("Hindi", ignoreCase = true)
+                    "Hindi" -> ch.language.equals("Hindi", ignoreCase = true)
                     "Bengali" -> ch.language.equals("Bengali", ignoreCase = true) || ch.countryCode.equals("BD", ignoreCase = true)
                     else -> true
                 }
@@ -253,13 +221,15 @@ fun SearchScreen(
                     else -> true
                 }
                 val matchStatus = activeStrictStatus.matches(ch)
+                val matchingCountryCodes = if (q.isEmpty()) emptySet() else WorldCountriesCatalog.findCountryCodesMatchingQuery(q)
                 val matchQuery = q.isEmpty() ||
                     ch.name.contains(q, ignoreCase = true) ||
                     ch.countryName.contains(q, ignoreCase = true) ||
                     ch.countryCode.contains(q, ignoreCase = true) ||
                     ch.category.contains(q, ignoreCase = true) ||
                     ch.language.contains(q, ignoreCase = true) ||
-                    ch.networkType.contains(q, ignoreCase = true)
+                    ch.networkType.contains(q, ignoreCase = true) ||
+                    (matchingCountryCodes.isNotEmpty() && ch.countryCode.uppercase() in matchingCountryCodes)
                 matchLive && matchCat && matchScopeExtra && matchLang && matchCountry && matchPlayback && matchAccess && matchStatus && matchQuery
             }.sortedWith(compareBy<Channel> { !it.isLivePlayable }.thenBy { it.name.lowercase() })
         }
@@ -268,7 +238,35 @@ fun SearchScreen(
         debouncedQuery, selectedCategory, selectedLanguage, selectedCountry,
         selectedPlaybackType, selectedAccessType, selectedStrictStatusKey, liveOnly, selectedScope
     ) {
-        mutableIntStateOf(30)
+        mutableIntStateOf(50)
+    }
+
+    val listState = rememberLazyListState()
+    val shouldLoadMoreRemote by remember(
+        useServerSearch,
+        remoteState?.items?.size,
+        remoteState?.hasMore,
+        remoteState?.isLoadingMore,
+        remoteState?.isLoadingInitial
+    ) {
+        derivedStateOf {
+            if (!useServerSearch) false
+            else {
+                val st = remoteState ?: return@derivedStateOf false
+                if (!st.hasMore || st.isLoadingMore || st.isLoadingInitial || st.items.isEmpty()) false
+                else {
+                    val layoutInfo = listState.layoutInfo
+                    val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                    val totalItems = layoutInfo.totalItemsCount
+                    totalItems > 0 && lastVisible >= (totalItems - 6).coerceAtLeast(0)
+                }
+            }
+        }
+    }
+    LaunchedEffect(shouldLoadMoreRemote) {
+        if (shouldLoadMoreRemote) {
+            onLoadNextPage?.invoke()
+        }
     }
 
     Scaffold(
@@ -290,6 +288,7 @@ fun SearchScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.background)
@@ -319,7 +318,7 @@ fun SearchScreen(
                 )
             }
 
-            // Unified Entertainment Scope Chips (All, Live TV, Movies, Cartoons & Anime, Web Series, Hindi Dubbed, Bengali)
+            // Live TV Search Scope Chips
             item {
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(searchScopes) { scope ->
@@ -439,14 +438,14 @@ fun SearchScreen(
                 }
             }
 
-            // Country Filter Row
+            // Country Filter Row (all 232 nations with EN + বাংলা labels)
             if (countries.size > 1) {
                 item {
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(countries.take(30)) { country ->
-                            val selected = country == selectedCountry
+                        items(countries, key = { "srch_cc_${it.first}" }) { (countryValue, countryLabel) ->
+                            val selected = countryValue == selectedCountry
                             Surface(
-                                onClick = { selectedCountry = country },
+                                onClick = { selectedCountry = countryValue },
                                 shape = RoundedCornerShape(50),
                                 color = if (selected) SoftPurple else MaterialTheme.colorScheme.surfaceContainer,
                                 border = BorderStroke(
@@ -456,7 +455,7 @@ fun SearchScreen(
                                 modifier = Modifier.minimumInteractiveComponentSize()
                             ) {
                                 Text(
-                                    text = country,
+                                    text = countryLabel,
                                     style = MaterialTheme.typography.labelLarge,
                                     color = if (selected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurface,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp)
@@ -553,35 +552,20 @@ fun SearchScreen(
                 }
             }
 
-            if (vodResults.isNotEmpty()) {
-                item {
-                    SectionHeader(title = "Movies, Anime, Cartoons & Series (${vodResults.size})")
-                }
-                item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        items(vodResults, key = { "vod_srch_${it.id}" }) { media ->
-                            MediaPosterCard(
-                                item = media,
-                                onClick = { onOpenMediaDetail?.invoke(media.id) }
-                            )
-                        }
+            item {
+                val totalMatched = if (useServerSearch && remoteState.totalServerRecords > results.size) {
+                    remoteState.totalServerRecords
+                } else results.size.toLong()
+                SectionHeader(
+                    title = when {
+                        useServerSearch && remoteState.fromServer -> "Results (${results.size} loaded / $totalMatched Cloud)"
+                        useServerSearch && totalMatched > results.size -> "Results (${results.size} loaded / $totalMatched Room DB)"
+                        else -> "Results (${results.size})"
                     }
-                }
+                )
             }
 
-            if (results.isNotEmpty() || selectedScope == "All" || selectedScope == "Live TV" || selectedScope == "Hindi Dubbed" || selectedScope == "Bengali") {
-                item {
-                    SectionHeader(
-                        title = if (useServerSearch && remoteState.fromServer) {
-                            "Results (${results.size} loaded • Server)"
-                        } else {
-                            "Results (${results.size})"
-                        }
-                    )
-                }
-            }
-
-            if (isLoading && allChannels.isEmpty() && vodResults.isEmpty()) {
+            if (isLoading && allChannels.isEmpty()) {
                 item {
                     Box(
                         modifier = Modifier
@@ -592,7 +576,7 @@ fun SearchScreen(
                         CircularProgressIndicator(color = ElectricBlue)
                     }
                 }
-            } else if (results.isEmpty() && vodResults.isEmpty()) {
+            } else if (results.isEmpty()) {
                 item {
                     EmptyStateView(
                         title = strings.searchEmptyTitle,
@@ -600,7 +584,8 @@ fun SearchScreen(
                     )
                 }
             } else if (results.isNotEmpty()) {
-                items(results.take(visibleCount), key = { it.id }, contentType = { "channel_card" }) { channel ->
+                val displayList = if (useServerSearch && remoteState.items.isNotEmpty()) results else results.take(visibleCount)
+                items(displayList, key = { it.id }, contentType = { "channel_card" }) { channel ->
                     ChannelCard(
                         channel = channel,
                         isFavorite = channel.id in favoriteIds,
@@ -608,7 +593,7 @@ fun SearchScreen(
                         onToggleFavorite = onToggleFavorite
                     )
                 }
-                if (visibleCount < results.size) {
+                if (!(useServerSearch && remoteState.items.isNotEmpty()) && visibleCount < results.size) {
                     item {
                         val remaining = results.size - visibleCount
                         Row(
@@ -644,8 +629,9 @@ fun SearchScreen(
                             .testTag("search_load_more_cloud")
                     ) {
                         Text(
-                            if (remoteState.isLoadingMore) "Loading next cloud page..."
-                            else "Load More from Cloud (+${remoteState.pageSize})"
+                            if (remoteState.isLoadingMore) "Loading next page..."
+                            else if (remoteState.fromServer) "Load More from Cloud (+${remoteState.pageSize})"
+                            else "Load More Channels (+${remoteState.pageSize})"
                         )
                     }
                 }

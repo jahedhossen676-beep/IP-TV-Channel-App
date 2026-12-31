@@ -58,8 +58,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.data.model.Channel
 import com.example.data.network.IptvOrgLiveApi
-import com.example.data.network.TmdbMetadataService
 import com.example.playback.DeveloperDiagnosticsState
+import com.example.update.AppUpdateBackgroundCoordinator
 import com.example.ui.theme.CrispWhite
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
@@ -75,6 +75,9 @@ fun DeveloperDiagnosticsScreen(
 ) {
     val context = LocalContext.current
     val snapshot by DeveloperDiagnosticsState.snapshot.collectAsStateWithLifecycle()
+    val adminUpdateDiag by remember(context) {
+        AppUpdateBackgroundCoordinator.getInstance(context)
+    }.adminDiagnostics.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
     val coroutineScope = rememberCoroutineScope()
 
@@ -91,14 +94,6 @@ fun DeveloperDiagnosticsScreen(
                 lastRefreshMs = IptvOrgLiveApi.lastLoadedAtMs,
                 cachedStreamCount = IptvOrgLiveApi.loadedStreamCount,
                 fromCache = IptvOrgLiveApi.lastLoadedFromCache
-            )
-        }
-        val tmdbConfigured = TmdbMetadataService.isConfigured()
-        val currentTmdb = DeveloperDiagnosticsState.snapshot.value.tmdbLastStatus
-        if (currentTmdb == "Not checked yet") {
-            DeveloperDiagnosticsState.updateTmdbStatus(
-                configured = tmdbConfigured,
-                status = if (tmdbConfigured) "Configured (key hidden)" else "Not configured"
             )
         }
     }
@@ -204,16 +199,7 @@ fun DeveloperDiagnosticsScreen(
             }
 
             item {
-                DiagnosticsSectionCard(title = "TMDB & Network") {
-                    DiagnosticsRow(
-                        label = "TMDB API configured",
-                        value = if (snapshot.tmdbConfigured) "Yes (key hidden)" else "No",
-                        accent = if (snapshot.tmdbConfigured) EmeraldOnline else LivePulseRed
-                    )
-                    DiagnosticsRow(
-                        label = "TMDB connection status",
-                        value = snapshot.tmdbLastStatus
-                    )
+                DiagnosticsSectionCard(title = "Network Status") {
                     DiagnosticsRow(
                         label = "Current network status",
                         value = snapshot.networkStatus,
@@ -256,6 +242,53 @@ fun DeveloperDiagnosticsScreen(
                         value = snapshot.lastFailedRequest,
                         monospace = true
                     )
+                }
+            }
+
+            item {
+                DiagnosticsSectionCard(title = "App Update Verification (Admin Only)") {
+                    DiagnosticsRow(label = "Update source", value = adminUpdateDiag.sourceOrigin.label)
+                    DiagnosticsRow(label = "Repository", value = adminUpdateDiag.githubRepo, monospace = true)
+                    DiagnosticsRow(
+                        label = "Target release",
+                        value = if (adminUpdateDiag.latestReleaseVersionCode > 0) {
+                            "v${adminUpdateDiag.latestReleaseVersionName} (${adminUpdateDiag.latestReleaseVersionCode})"
+                        } else {
+                            "None"
+                        }
+                    )
+                    DiagnosticsRow(
+                        label = "APK download URL",
+                        value = adminUpdateDiag.downloadUrl.ifBlank { "None" },
+                        monospace = true
+                    )
+                    DiagnosticsRow(
+                        label = "4-Gate Security Verification",
+                        value = "SHA-256: ${adminUpdateDiag.sha256Verified} • Pkg: ${adminUpdateDiag.packageNameVerified} • VerCode: ${adminUpdateDiag.versionCodeVerified} • SigningCert: ${adminUpdateDiag.signingCertVerified}",
+                        accent = if (adminUpdateDiag.sha256Verified && adminUpdateDiag.signingCertVerified) EmeraldOnline else ElectricBlueBright
+                    )
+                    DiagnosticsRow(
+                        label = "Expected SHA-256",
+                        value = adminUpdateDiag.sha256Expected.ifBlank { "N/A" },
+                        monospace = true
+                    )
+                    DiagnosticsRow(
+                        label = "Verified SHA-256",
+                        value = adminUpdateDiag.sha256Actual.ifBlank { "N/A" },
+                        monospace = true
+                    )
+                    DiagnosticsRow(
+                        label = "Verification status",
+                        value = adminUpdateDiag.technicalStatus,
+                        accent = if (adminUpdateDiag.lastTechnicalError != null) LivePulseRed else EmeraldOnline
+                    )
+                    if (!adminUpdateDiag.lastTechnicalError.isNullOrBlank()) {
+                        DiagnosticsRow(
+                            label = "Last technical error",
+                            value = adminUpdateDiag.lastTechnicalError.orEmpty(),
+                            accent = LivePulseRed
+                        )
+                    }
                 }
             }
 

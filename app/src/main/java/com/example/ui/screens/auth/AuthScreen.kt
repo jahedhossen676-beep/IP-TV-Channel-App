@@ -28,6 +28,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.PersonAdd
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -81,7 +82,8 @@ import kotlinx.coroutines.tasks.await
 fun AuthScreen(
     onAuthSuccess: () -> Unit,
     onContinueAsGuest: () -> Unit = {},
-    enableAutoSignIn: Boolean = true
+    enableAutoSignIn: Boolean = true,
+    externalInfoMessage: String? = null
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -266,12 +268,17 @@ fun AuthScreen(
                         AuthMode.WELCOME -> WelcomeAuthContent(
                             isLoading = isLoading,
                             errorMessage = errorMessage,
-                            infoBannerMessage = infoBannerMessage,
+                            infoBannerMessage = infoBannerMessage ?: externalInfoMessage,
                             onContinueWithGoogle = triggerGoogleSignIn,
                             onContinueWithEmail = {
                                 errorMessage = null
                                 infoBannerMessage = null
                                 authMode = AuthMode.EMAIL_SIGN_IN
+                            },
+                            onContinueWithPhone = {
+                                errorMessage = null
+                                infoBannerMessage = null
+                                authMode = AuthMode.PHONE_SIGN_IN
                             },
                             onCreateNewAccount = {
                                 errorMessage = null
@@ -279,6 +286,19 @@ fun AuthScreen(
                                 authMode = AuthMode.CREATE_ACCOUNT
                             },
                             onOpenDiagnostics = { showDiagnosticsDialog = true }
+                        )
+
+                        AuthMode.PHONE_SIGN_IN -> PhoneOtpSignInContent(
+                            isGlobalLoading = isLoading,
+                            onBack = {
+                                errorMessage = null
+                                authMode = AuthMode.WELCOME
+                            },
+                            onAuthSuccess = {
+                                isLoading = false
+                                onAuthSuccess()
+                            },
+                            onContinueWithGoogle = triggerGoogleSignIn
                         )
 
                         AuthMode.EMAIL_SIGN_IN -> EmailSignInContent(
@@ -331,6 +351,7 @@ private fun WelcomeAuthContent(
     infoBannerMessage: String?,
     onContinueWithGoogle: () -> Unit,
     onContinueWithEmail: () -> Unit,
+    onContinueWithPhone: () -> Unit,
     onCreateNewAccount: () -> Unit,
     onOpenDiagnostics: () -> Unit
 ) {
@@ -440,6 +461,31 @@ private fun WelcomeAuthContent(
                         text = stringResource(R.string.auth_continue_with_email),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = onContinueWithPhone,
+                    enabled = !isLoading,
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.55f)),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrispWhite),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("continue_with_phone_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.PhoneAndroid,
+                        contentDescription = null,
+                        tint = ElectricBlueBright,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.size(8.dp))
+                    Text(
+                        text = stringResource(R.string.auth_continue_with_phone),
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold
                     )
                 }
 

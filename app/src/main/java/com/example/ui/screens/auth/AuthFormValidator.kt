@@ -3,7 +3,21 @@ package com.example.ui.screens.auth
 enum class AuthMode {
     WELCOME,
     EMAIL_SIGN_IN,
+    PHONE_SIGN_IN,
     CREATE_ACCOUNT
+}
+
+data class PhoneCountryCode(
+    val dialCode: String,
+    val countryName: String,
+    val isoCode: String
+)
+
+data class PhoneNormalizationResult(
+    val e164: String? = null,
+    val error: String? = null
+) {
+    val isValid: Boolean get() = e164 != null && error == null
 }
 
 data class SignInValidationResult(
@@ -117,6 +131,7 @@ object AuthFormValidator {
     fun resolveProviderBadgeLabel(providerIds: List<String>): String {
         return when {
             providerIds.contains("google.com") -> "Google OAuth"
+            providerIds.contains("phone") -> "Phone (OTP)"
             providerIds.contains("password") -> "Email & Password"
             providerIds.isEmpty() -> "Firebase Auth"
             else -> providerIds.first().replaceFirstChar { it.uppercase() }
@@ -126,6 +141,7 @@ object AuthFormValidator {
     fun resolveAccountTypeLabel(providerIds: List<String>, isAdmin: Boolean): String {
         val baseType = when {
             providerIds.contains("google.com") -> "Google Account"
+            providerIds.contains("phone") -> "Phone OTP Account"
             providerIds.contains("password") -> "Email & Password Account"
             else -> "Verified Member"
         }
@@ -135,6 +151,60 @@ object AuthFormValidator {
     fun isGmailAddress(email: String): Boolean {
         val lower = email.trim().lowercase()
         return lower.endsWith("@gmail.com") || lower.endsWith("@googlemail.com")
+    }
+
+    val SUPPORTED_COUNTRY_CODES: List<PhoneCountryCode> = listOf(
+        PhoneCountryCode("+880", "Bangladesh", "BD"),
+        PhoneCountryCode("+91", "India", "IN"),
+        PhoneCountryCode("+92", "Pakistan", "PK"),
+        PhoneCountryCode("+1", "USA / Canada", "US"),
+        PhoneCountryCode("+44", "United Kingdom", "GB"),
+        PhoneCountryCode("+971", "UAE", "AE"),
+        PhoneCountryCode("+966", "Saudi Arabia", "SA"),
+        PhoneCountryCode("+60", "Malaysia", "MY")
+    )
+
+    const val OTP_CODE_LENGTH = 6
+
+    fun normalizePhoneToE164(countryDialCode: String, rawLocalNumber: String): PhoneNormalizationResult {
+        val cleanDial = countryDialCode.trim().let { if (it.startsWith("+")) it else "+$it" }
+        val dialDigits = cleanDial.drop(1).filter { it.isDigit() }
+        if (dialDigits.isEmpty() || dialDigits.length > 4) {
+            return PhoneNormalizationResult(error = "Invalid country code.")
+        }
+        val trimmed = rawLocalNumber.trim()
+        if (trimmed.isEmpty()) {
+            return PhoneNormalizationResult(error = "Please enter your mobile number.")
+        }
+        if (trimmed.startsWith("+")) {
+            val allDigits = trimmed.drop(1).filter { it.isDigit() }
+            return if (allDigits.length in 8..15) {
+                PhoneNormalizationResult(e164 = "+$allDigits")
+            } else {
+                PhoneNormalizationResult(error = "Enter a valid phone number with country code.")
+            }
+        }
+        val stripped = trimmed.filter { it.isDigit() }
+        if (trimmed.any { !it.isDigit() && it != ' ' && it != '-' && it != '(' && it != ')' }) {
+            return PhoneNormalizationResult(error = "Phone number should contain only digits.")
+        }
+        // Strip leading trunk '0' (e.g., BD 017xxxxxxxx -> 17xxxxxxxx -> +88017xxxxxxxx)
+        val subscriberDigits = stripped.trimStart('0')
+        val fullDigits = dialDigits + subscriberDigits
+        if (subscriberDigits.length < 6 || fullDigits.length !in 9..15) {
+            return PhoneNormalizationResult(error = "Please enter a valid mobile number for $cleanDial.")
+        }
+        return PhoneNormalizationResult(e164 = "+$fullDigits")
+    }
+
+    fun validateOtpCode(code: String): String? {
+        val trimmed = code.trim()
+        return when {
+            trimmed.isEmpty() -> "Please enter the 6-digit OTP code."
+            !trimmed.all { it.isDigit() } -> "OTP code must contain only digits."
+            trimmed.length != OTP_CODE_LENGTH -> "OTP code must be exactly $OTP_CODE_LENGTH digits."
+            else -> null
+        }
     }
 }
 
@@ -163,6 +233,16 @@ object AuthErrorMapper {
                 "A Google Sign-In screen is already open. Please finish or close it and try again."
             code == "ERROR_WEB_STORAGE_UNSUPPORTED" ->
                 "Browser storage is unavailable. Please use the main Continue with Google button."
+            code == "ERROR_INVALID_VERIFICATION_CODE" || msg.contains("verification code", ignoreCase = true) ->
+                "Incorrect OTP code. Please check the SMS code and try again."
+            code == "ERROR_SESSION_EXPIRED" || msg.contains("sms code has expired", ignoreCase = true) ->
+                "This OTP code has expired. Please tap Resend OTP to get a new code."
+            code == "ERROR_INVALID_PHONE_NUMBER" ->
+                "Invalid phone number format. Include your country code (for example +8801XXXXXXXXX)."
+            code == "ERROR_QUOTA_EXCEEDED" ->
+                "SMS OTP quota reached for today. Please try again later or sign in with Google."
+            code == "ERROR_MISSING_CLIENT_IDENTIFIER" || code == "ERROR_APP_NOT_AUTHORIZED" ->
+                "Phone sign-in verification is not configured on Firebase Console yet (add SHA-1/SHA-256 & enable Phone Auth)."
             code == "ERROR_TOO_MANY_REQUESTS" ->
                 "Too many attempts. Please wait a moment and try again."
             else -> msg.takeIf { it.isNotBlank() && it.length <= 220 }

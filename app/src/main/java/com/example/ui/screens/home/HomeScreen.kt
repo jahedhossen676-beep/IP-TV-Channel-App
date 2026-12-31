@@ -28,17 +28,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.AdminPanelSettings
-import androidx.compose.material.icons.filled.Animation
-import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Flag
 import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -74,19 +69,15 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
-import com.example.data.download.OfflineDownloadManager
 import com.example.data.local.LocalCatalogStats
 import com.example.data.model.Category
 import com.example.data.model.Channel
 import com.example.data.model.Country
-import com.example.data.model.EntertainmentContentType
-import com.example.data.model.EntertainmentMediaItem
 import com.example.data.model.FavoriteChannel
-import com.example.data.model.MediaPlaybackProgress
-import com.example.data.model.MediaWatchlistItem
 import com.example.data.model.UiState
 import com.example.data.model.WatchHistoryEntry
-import com.example.data.seed.BundledEntertainmentCatalog
+import com.example.data.model.toChannel
+import com.example.data.repository.FirestoreQuotaGuard
 import com.example.ui.components.CategoryTile
 import com.example.ui.components.ChannelCard
 import com.example.ui.components.CompactChannelTile
@@ -95,16 +86,14 @@ import com.example.ui.components.EmptyStateView
 import com.example.ui.components.FeaturedHeroCard
 import com.example.ui.components.IpTvBrandLogo
 import com.example.ui.components.SectionHeader
-import com.example.ui.screens.entertainment.MediaPosterCard
-import com.example.ui.screens.media.MediaHubFilter
 import com.example.ui.strings.AppLanguage
 import com.example.ui.strings.LocalizedText
+import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.LivePulseRed
 import com.example.ui.theme.SoftPurple
-import com.example.ui.viewmodel.HomeEntertainmentFeedsState
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.launch
 
@@ -131,23 +120,17 @@ fun HomeScreen(
     onOpenAdmin: () -> Unit,
     globalServerTotal: Long = 0L,
     onOpenExplorer: (() -> Unit)? = null,
-    onOpenMediaHub: ((String) -> Unit)? = null,
     isSyncingCatalog: Boolean = false,
     onSyncCatalog: (() -> Unit)? = null,
     onRetry: () -> Unit = {},
-    onOpenMediaDetail: (String) -> Unit = {},
-    onOpenVodPlayer: (mediaId: String, episodeId: String, pos: Long) -> Unit = { _, _, _ -> },
-    onOpenWatchlist: () -> Unit = {},
-    onOpenOfflineDownloads: () -> Unit = {},
-    vodWatchlist: List<MediaWatchlistItem> = emptyList(),
-    vodProgress: List<MediaPlaybackProgress> = emptyList(),
-    vodMedia: List<EntertainmentMediaItem> = BundledEntertainmentCatalog.allMedia,
-    vodHomeFeeds: HomeEntertainmentFeedsState = HomeEntertainmentFeedsState(),
     localCatalogStats: LocalCatalogStats? = null,
     isCatalogSeeding: Boolean = false,
-    cachedCatalogCounts: Pair<Long, Long> = 0L to 0L
+    cachedCatalogCounts: Pair<Long, Long> = 0L to 0L,
+    userSettings: com.example.settings.AppUserSettings? = null
 ) {
+    val activeSettings = userSettings ?: com.example.ui.theme.LocalAppUserSettings.current
     val favoriteIds = remember(favorites) { favorites.map { it.channelId }.toSet() }
+    val quotaStatus by FirestoreQuotaGuard.status.collectAsState()
     val allChannels = (channelsState as? UiState.Success)?.data ?: emptyList()
     val catalogStats = remember(allChannels) {
         val live = ArrayList<Channel>(allChannels.size)
@@ -160,18 +143,12 @@ fun HomeScreen(
         val feat = ArrayList<Channel>(8)
         val pop = ArrayList<Channel>(10)
         val trend = ArrayList<Channel>(8)
-        val movies = ArrayList<Channel>(64)
-        val strictSeries = ArrayList<Channel>(64)
-        val cartoons = ArrayList<Channel>(64)
 
         for (ch in allChannels) {
             val code = ch.countryCode.uppercase()
             if (code.isNotBlank()) countriesSeen.add(code)
             val catKey = ch.category.lowercase()
             if (catKey.isNotBlank()) catCounts[catKey] = (catCounts[catKey] ?: 0) + 1
-            if (MediaHubFilter.matchesMovieChannel(ch)) movies.add(ch)
-            if (MediaHubFilter.matchesSeriesChannel(ch, includeEntertainment = false)) strictSeries.add(ch)
-            if (MediaHubFilter.matchesCartoonChannel(ch)) cartoons.add(ch)
             if (code == "BD") bdTotal++
             if (ch.isLivePlayable) {
                 live.add(ch)
@@ -188,18 +165,12 @@ fun HomeScreen(
         val effectivePop = if (pop.isNotEmpty()) pop else live.take(10)
         val effectiveTrend = if (trend.isNotEmpty()) trend else live.sortedByDescending { it.viewCount }.take(8)
         val recent = live.sortedByDescending { it.createdAt ?: Timestamp(0, 0) }.take(10)
-        val liveOrder = compareByDescending<Channel> { it.isLivePlayable }
-            .thenByDescending { it.healthStatus == "healthy" }
-            .thenBy { it.name.lowercase() }
         HomeCatalogStats(
             liveChannels = live,
             featuredChannels = effectiveFeat,
             popularChannels = effectivePop,
             trendingChannels = effectiveTrend,
             recentlyAdded = recent,
-            movieChannels = movies.sortedWith(liveOrder),
-            strictSeriesChannels = strictSeries.sortedWith(liveOrder),
-            cartoonChannels = cartoons.sortedWith(liveOrder),
             liveCountryCounts = liveCountry,
             pendingCountryCounts = pendingCountry,
             countriesWithChannelsCount = countriesSeen.size,
@@ -211,7 +182,20 @@ fun HomeScreen(
 
     val liveChannels = catalogStats.liveChannels
     val featuredChannels = catalogStats.featuredChannels
-    val popularCountries = remember(countries) { countries.filter { it.popular } }
+    val popularCountries = remember(countries, activeSettings.defaultCountryCode, activeSettings.channelRegionPref) {
+        val defCode = activeSettings.defaultCountryCode.uppercase()
+        val southAsia = setOf("BD", "IN", "PK", "NP", "LK")
+        val base = countries.filter { it.popular || it.code.equals(defCode, ignoreCase = true) }
+        when (activeSettings.channelRegionPref) {
+            com.example.settings.ChannelRegionPref.HOME_COUNTRY_FIRST ->
+                base.sortedByDescending { it.code.equals(defCode, ignoreCase = true) }
+            com.example.settings.ChannelRegionPref.SOUTH_ASIA ->
+                base.sortedByDescending {
+                    if (it.code.equals(defCode, ignoreCase = true)) 2 else if (it.code.uppercase() in southAsia) 1 else 0
+                }
+            com.example.settings.ChannelRegionPref.GLOBAL -> base
+        }
+    }
     val popularChannels = catalogStats.popularChannels
     val trendingChannels = catalogStats.trendingChannels
     val recentlyAddedLive = catalogStats.recentlyAdded
@@ -273,42 +257,11 @@ fun HomeScreen(
     }
 
     val coroutineScope = rememberCoroutineScope()
-    val context = LocalContext.current
-    val downloadManager = remember(context) { OfflineDownloadManager.getInstance(context) }
-    val offlineDownloads by downloadManager.downloads.collectAsState()
 
-    val allVods = remember(vodMedia) {
-        if (vodMedia.isNotEmpty()) vodMedia else BundledEntertainmentCatalog.allMedia
-    }
-    val moviesPool = remember(allVods) { allVods.filter { it.contentType.equals("movie", ignoreCase = true) } }
-    val seriesPool = remember(allVods) { allVods.filter { it.contentType.equals("series", ignoreCase = true) } }
-    val cartoonsPool = remember(allVods) {
-        allVods.filter { it.contentType.equals("cartoon", ignoreCase = true) || it.contentType.equals("anime", ignoreCase = true) }
-    }
-
-    val featuredVodBanner = remember(vodHomeFeeds.featuredBanner, allVods) {
-        vodHomeFeeds.featuredBanner.ifEmpty { allVods.filter { it.featured }.ifEmpty { allVods.take(5) } }
-    }
-    val trendingMovies = remember(vodHomeFeeds.trendingMovies, moviesPool) {
-        vodHomeFeeds.trendingMovies.ifEmpty { moviesPool.filter { it.trending }.ifEmpty { moviesPool } }
-    }
-    val popularMovies = remember(vodHomeFeeds.popularMovies, moviesPool) {
-        vodHomeFeeds.popularMovies.ifEmpty { moviesPool.filter { it.popular }.ifEmpty { moviesPool } }
-    }
-    val trendingCartoons = remember(vodHomeFeeds.trendingCartoons, cartoonsPool) {
-        vodHomeFeeds.trendingCartoons.ifEmpty { cartoonsPool }
-    }
-    val popularWebSeries = remember(vodHomeFeeds.popularWebSeries, seriesPool) {
-        vodHomeFeeds.popularWebSeries.ifEmpty { seriesPool.filter { it.popular }.ifEmpty { seriesPool } }
-    }
-    val popularTvSeries = remember(vodHomeFeeds.popularTvSeries, seriesPool) {
-        vodHomeFeeds.popularTvSeries.ifEmpty { seriesPool }
-    }
-    val recentlyAddedVods = remember(vodHomeFeeds.recentlyAdded, allVods) {
-        vodHomeFeeds.recentlyAdded.ifEmpty { allVods.sortedByDescending { it.releaseYear } }
-    }
-    val recommendedVods = remember(vodHomeFeeds.recommendedContent, allVods) {
-        vodHomeFeeds.recommendedContent.ifEmpty { allVods.sortedByDescending { it.rating } }
+    val listSpacing = when (activeSettings.homeLayoutMode) {
+        com.example.settings.HomeLayoutMode.COMPACT -> 11.dp
+        com.example.settings.HomeLayoutMode.CLASSIC -> 14.dp
+        com.example.settings.HomeLayoutMode.STANDARD -> 18.dp
     }
 
     LazyColumn(
@@ -317,9 +270,9 @@ fun HomeScreen(
             .background(MaterialTheme.colorScheme.background)
             .testTag("home_screen"),
         contentPadding = PaddingValues(start = 16.dp, top = 14.dp, end = 16.dp, bottom = 28.dp),
-        verticalArrangement = Arrangement.spacedBy(18.dp)
+        verticalArrangement = Arrangement.spacedBy(listSpacing)
     ) {
-        // 1. Header (Brand Logo, Watchlist, Admin if allowed, Settings, Profile)
+        // 1. Header (Brand Logo, Admin if allowed, Settings, Profile)
         item {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -330,16 +283,6 @@ fun HomeScreen(
                     IpTvBrandLogo(badgeSize = 38.dp, showWordmark = true)
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconButton(
-                        onClick = onOpenWatchlist,
-                        modifier = Modifier.testTag("home_watchlist_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Bookmark,
-                            contentDescription = "Watchlist",
-                            tint = LivePulseRed
-                        )
-                    }
                     if (isAdmin) {
                         IconButton(
                             onClick = onOpenAdmin,
@@ -409,54 +352,37 @@ fun HomeScreen(
             }
         }
 
-        // 3. Featured Content Cinematic Hero Banner (TMDB + VOD showcase)
-        if (featuredVodBanner.isNotEmpty()) {
-            item {
-                val heroPagerState = rememberPagerState(pageCount = { featuredVodBanner.size })
-                Column(
-                    modifier = Modifier.testTag("home_featured_vod_banner"),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
+        if (quotaStatus.isPaused) {
+            item(key = "home_quota_offline_notice") {
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = AmberWarning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.45f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("home_quota_paused_banner")
                 ) {
-                    SectionHeader(title = "Featured Content")
-                    HorizontalPager(
-                        state = heroPagerState,
-                        pageSpacing = 12.dp,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { page ->
-                        val item = featuredVodBanner[page]
-                        FeaturedVodHeroBanner(
-                            item = item,
-                            onClick = { onOpenMediaDetail(item.id) }
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = quotaStatus.bengaliStatusTitle(),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberWarning
                         )
-                    }
-                    if (featuredVodBanner.size > 1) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.Center,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            repeat(featuredVodBanner.size) { index ->
-                                val selected = heroPagerState.currentPage == index
-                                val dotColor by animateColorAsState(
-                                    targetValue = if (selected) LivePulseRed else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f),
-                                    label = "vod_hero_dot"
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .padding(horizontal = 3.dp)
-                                        .height(6.dp)
-                                        .width(if (selected) 20.dp else 6.dp)
-                                        .clip(CircleShape)
-                                        .background(dotColor)
-                                )
-                            }
-                        }
+                        Text(
+                            text = "অফলাইন ক্যাশ ও স্থানীয় চ্যানেল তালিকা সচল আছে। নিরাপদ সিঙ্ক: ${quotaStatus.nextRetryFormattedDhaka()}।",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
                     }
                 }
             }
         }
 
-        // 4. Explore Live Channels
+        // 3. Explore Live Channels (IPTV-only primary directory entry)
         item {
             Column(
                 modifier = Modifier.testTag("home_global_entertainment_hub"),
@@ -479,16 +405,88 @@ fun HomeScreen(
             }
         }
 
-        // 5. Continue Watching (strictly shown only if playback history exists)
-        if (vodProgress.isNotEmpty() || watchHistory.isNotEmpty()) {
-            item {
-                UnifiedContinueWatchingSection(
-                    liveHistory = watchHistory,
-                    vodProgress = vodProgress,
-                    onPlayChannel = onPlayChannel,
-                    onResumeVod = onOpenVodPlayer,
-                    onOpenMediaDetail = onOpenMediaDetail
-                )
+        // 4. Personal Sections (Favorites + Recently Watched) when ordered at top
+        if (activeSettings.homeContentOrder == com.example.settings.HomeContentOrder.PERSONAL_FIRST) {
+            if (activeSettings.showFavoritesSection && favorites.isNotEmpty()) {
+                item(key = "home_favorites_personal_first") {
+                    Column(
+                        modifier = Modifier.testTag("home_favorites_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(
+                            title = if (language == AppLanguage.BN) "পছন্দের চ্যানেল" else "Favorite Channels",
+                            actionLabel = strings.seeAll,
+                            onAction = onOpenFavorites
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(favorites.take(10), key = { "home_fav_top_${it.channelId}" }) { fav ->
+                                CompactChannelTile(
+                                    channel = fav.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (activeSettings.showRecentlyWatched && watchHistory.isNotEmpty()) {
+                item(key = "home_recent_personal_first") {
+                    Column(
+                        modifier = Modifier.testTag("home_recently_watched_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(title = "Continue Watching (দেখা চালিয়ে যান)")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(watchHistory.take(8), key = { "live_hist_top_${it.channelId}" }) { entry ->
+                                CompactChannelTile(
+                                    channel = entry.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (activeSettings.homeContentOrder == com.example.settings.HomeContentOrder.DEFAULT) {
+            if (activeSettings.showFavoritesSection && favorites.isNotEmpty()) {
+                item(key = "home_favorites_default") {
+                    Column(
+                        modifier = Modifier.testTag("home_favorites_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(
+                            title = if (language == AppLanguage.BN) "পছন্দের চ্যানেল" else "Favorite Channels",
+                            actionLabel = strings.seeAll,
+                            onAction = onOpenFavorites
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(favorites.take(10), key = { "home_fav_def_${it.channelId}" }) { fav ->
+                                CompactChannelTile(
+                                    channel = fav.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (activeSettings.showRecentlyWatched && watchHistory.isNotEmpty()) {
+                item(key = "home_recent_default") {
+                    Column(
+                        modifier = Modifier.testTag("home_recently_watched_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(title = "Continue Watching (দেখা চালিয়ে যান)")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(watchHistory.take(8), key = { "live_hist_${it.channelId}" }) { entry ->
+                                CompactChannelTile(
+                                    channel = entry.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -510,8 +508,8 @@ fun HomeScreen(
                 isCatalogSeeding && effectiveTotalChannels > 0L -> "$effectivePlayableCount Playable • Indexing DB..."
                 isCatalogSeeding -> "Syncing full catalog..."
                 dbSeededStats != null -> "${dbSeededStats.availablePlayableChannels} Playable • ${dbSeededStats.metadataOnlyChannels} Dir • ${dbSeededStats.totalUnavailableAndOffline} Off"
-                globalServerTotal > allChannels.size -> "${allChannels.size} loaded • $pendingTotal dir"
-                else -> "$pendingTotal Directory (loaded)"
+                effectiveTotalChannels > allChannels.size.toLong() -> "$effectivePlayableCount Playable • $pendingTotal Dir"
+                else -> "$pendingTotal Directory"
             }
             val liveCardValue = if (isLoadingChannels && effectivePlayableCount == 0L) "..." else "$effectivePlayableCount"
             val liveCardSub = when {
@@ -662,14 +660,17 @@ fun HomeScreen(
                     if (bdPlayableRow.isNotEmpty()) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(
-                                text = "Bangladesh Live TV (${bdPlayableRow.size} playable / $bdAllCount)",
+                                text = "🇧🇩 বাংলাদেশ (Bangladesh) • ${bdPlayableRow.size}/$bdAllCount",
                                 style = MaterialTheme.typography.labelMedium,
                                 fontWeight = FontWeight.Bold,
-                                color = EmeraldOnline
+                                color = EmeraldOnline,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
                             Surface(
                                 onClick = { onOpenCountry("BD") },
@@ -684,6 +685,7 @@ fun HomeScreen(
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = EmeraldOnline,
+                                    maxLines = 1,
                                     modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                                 )
                             }
@@ -725,10 +727,11 @@ fun HomeScreen(
                                                 )
                                             }
                                             Text(
-                                                text = "BD",
+                                                text = "🇧🇩 BD",
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.Bold,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1
                                             )
                                         }
                                         Text(
@@ -826,7 +829,6 @@ fun HomeScreen(
             }
         }
 
-        // 5c. Free Full Playable Movies, Cartoons, Web Series & Classic TV Series (Public Archive + Local)
         // Live TV sections continue directly below
 
         // 15. Featured Live TV Swipeable Carousel
@@ -916,21 +918,7 @@ fun HomeScreen(
             }
         }
 
-        // 16. Offline Downloads & Watchlist
-        item {
-            HomeOfflineDownloadsRow(
-                downloads = offlineDownloads,
-                onOpenDownloads = onOpenOfflineDownloads,
-                onPlayOfflineItem = { item -> onOpenVodPlayer(item.mediaId, item.episodeId, 0L) }
-            )
-        }
-        item {
-            HomeWatchlistRow(
-                watchlist = vodWatchlist,
-                onOpenWatchlist = onOpenWatchlist,
-                onOpenDetail = onOpenMediaDetail
-            )
-        }
+        // Live TV regional hubs continue directly below (non-IPTV rows intentionally excluded)
 
         // 17. Regional Hubs (Bangladesh & India)
         item {
@@ -1013,19 +1001,67 @@ fun HomeScreen(
         }
 
         // 20. Categories Preview & Country Explorer
-        item {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                SectionHeader(title = "${strings.allCategories} (${categories.size})", actionLabel = strings.seeAll, onAction = onOpenCategories)
-                val previewCategories = categories.take(6)
-                for (rowIndex in previewCategories.indices step 2) {
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        val first = previewCategories[rowIndex]
-                        CategoryTile(first, categoryCounts[first.name.lowercase()] ?: 0, language == AppLanguage.BN, { onOpenCategory(first.name) }, Modifier.weight(1f))
-                        val second = previewCategories.getOrNull(rowIndex + 1)
-                        if (second != null) {
-                            CategoryTile(second, categoryCounts[second.name.lowercase()] ?: 0, language == AppLanguage.BN, { onOpenCategory(second.name) }, Modifier.weight(1f))
-                        } else {
-                            Spacer(modifier = Modifier.weight(1f))
+        if (activeSettings.homeContentOrder == com.example.settings.HomeContentOrder.LIVE_FIRST) {
+            if (activeSettings.showFavoritesSection && favorites.isNotEmpty()) {
+                item(key = "home_favorites_after_live") {
+                    Column(
+                        modifier = Modifier.testTag("home_favorites_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(
+                            title = if (language == AppLanguage.BN) "পছন্দের চ্যানেল" else "Favorite Channels",
+                            actionLabel = strings.seeAll,
+                            onAction = onOpenFavorites
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(favorites.take(10), key = { "home_fav_late_${it.channelId}" }) { fav ->
+                                CompactChannelTile(
+                                    channel = fav.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            if (activeSettings.showRecentlyWatched && watchHistory.isNotEmpty()) {
+                item(key = "home_recent_after_live") {
+                    Column(
+                        modifier = Modifier.testTag("home_recently_watched_section"),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        SectionHeader(title = "Continue Watching (দেখা চালিয়ে যান)")
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                            items(watchHistory.take(8), key = { "live_hist_late_${it.channelId}" }) { entry ->
+                                CompactChannelTile(
+                                    channel = entry.toChannel(),
+                                    onPlay = onPlayChannel
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (activeSettings.showCategorySection) {
+            item {
+                Column(
+                    modifier = Modifier.testTag("home_categories_section"),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SectionHeader(title = "${strings.allCategories} (${categories.size})", actionLabel = strings.seeAll, onAction = onOpenCategories)
+                    val previewCategories = categories.take(6)
+                    for (rowIndex in previewCategories.indices step 2) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val first = previewCategories[rowIndex]
+                            CategoryTile(first, categoryCounts[first.name.lowercase()] ?: 0, language == AppLanguage.BN, { onOpenCategory(first.name) }, Modifier.weight(1f))
+                            val second = previewCategories.getOrNull(rowIndex + 1)
+                            if (second != null) {
+                                CategoryTile(second, categoryCounts[second.name.lowercase()] ?: 0, language == AppLanguage.BN, { onOpenCategory(second.name) }, Modifier.weight(1f))
+                            } else {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
                         }
                     }
                 }
@@ -1052,10 +1088,42 @@ fun HomeScreen(
 
         if (liveChannels.isNotEmpty()) {
             item {
-                SectionHeader(title = "All Live Channels Loaded (${liveChannels.size})")
+                val hasMoreInDb = effectivePlayableCount > liveChannels.size.toLong()
+                SectionHeader(
+                    title = if (hasMoreInDb) {
+                        "Live Channels ($effectivePlayableCount Playable • $effectiveTotalChannels Total)"
+                    } else {
+                        "All Live Channels Loaded (${liveChannels.size})"
+                    },
+                    actionLabel = if (hasMoreInDb) "Explore All" else null,
+                    onAction = if (hasMoreInDb) ({ onOpenExplorer?.invoke() ?: onOpenSearch() }) else null
+                )
             }
-            items(shownLiveChannels, key = { "all_live_${it.id}" }, contentType = { "channel_card" }) { ch ->
-                ChannelCard(channel = ch, isFavorite = ch.id in favoriteIds, onPlay = onPlayChannel, onToggleFavorite = onToggleFavorite)
+            if (activeSettings.channelViewMode == com.example.settings.ChannelViewMode.GRID) {
+                val rows = shownLiveChannels.chunked(2)
+                items(rows, key = { row -> "grid_live_${row.first().id}" }) { row ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("home_live_grid_row"),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        row.forEach { ch ->
+                            CompactChannelTile(
+                                channel = ch,
+                                onPlay = onPlayChannel,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                        if (row.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            } else {
+                items(shownLiveChannels, key = { "all_live_${it.id}" }, contentType = { "channel_card" }) { ch ->
+                    ChannelCard(channel = ch, isFavorite = ch.id in favoriteIds, onPlay = onPlayChannel, onToggleFavorite = onToggleFavorite)
+                }
             }
             if (visibleAllCount < liveChannels.size) {
                 item {
@@ -1088,112 +1156,12 @@ fun HomeScreen(
     }
 }
 
-@Composable
-private fun FeaturedVodHeroBanner(
-    item: EntertainmentMediaItem,
-    onClick: () -> Unit
-) {
-    Surface(
-        onClick = onClick,
-        shape = RoundedCornerShape(20.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)),
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(220.dp)
-            .testTag("vod_hero_${item.id}")
-    ) {
-        Box(modifier = Modifier.fillMaxSize()) {
-            val heroUrl = item.backdropUrl.ifBlank { item.posterUrl }
-            if (heroUrl.isNotBlank()) {
-                AsyncImage(
-                    model = heroUrl,
-                    contentDescription = item.displayTitle,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = 0.15f),
-                                Color.Black.copy(alpha = 0.65f),
-                                Color.Black.copy(alpha = 0.94f)
-                            )
-                        )
-                    )
-            )
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Surface(shape = RoundedCornerShape(6.dp), color = LivePulseRed) {
-                        Text(
-                            text = item.contentType.replace('_', ' ').uppercase(),
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.ExtraBold,
-                            color = Color.White,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                        )
-                    }
-                    if (item.rating > 0.0) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(3.dp)) {
-                            Icon(Icons.Filled.Star, contentDescription = null, tint = LivePulseRed, modifier = Modifier.size(14.dp))
-                            Text("%.1f".format(item.rating), style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color.White)
-                        }
-                    }
-                    if (item.releaseYear > 0) {
-                        Text("${item.releaseYear}", style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.8f))
-                    }
-                }
-                Text(
-                    text = item.displayTitle,
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.ExtraBold,
-                    color = Color.White,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                if (item.genre.isNotBlank()) {
-                    Text(
-                        text = item.genre,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = Color.White.copy(alpha = 0.78f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Button(
-                    onClick = onClick,
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = LivePulseRed),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
-                ) {
-                    Text("View Details", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, color = Color.White)
-                }
-            }
-        }
-    }
-}
-
 private data class HomeCatalogStats(
     val liveChannels: List<Channel>,
     val featuredChannels: List<Channel>,
     val popularChannels: List<Channel>,
     val trendingChannels: List<Channel>,
     val recentlyAdded: List<Channel>,
-    val movieChannels: List<Channel>,
-    val strictSeriesChannels: List<Channel>,
-    val cartoonChannels: List<Channel>,
     val liveCountryCounts: Map<String, Int>,
     val pendingCountryCounts: Map<String, Int>,
     val countriesWithChannelsCount: Int,

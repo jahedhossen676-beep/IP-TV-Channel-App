@@ -24,6 +24,13 @@ import com.example.playback.OfficialBroadcasterIntegration
 import com.example.playback.PlaybackChecklistCodec
 import com.example.playback.PlaybackVerificationChecklist
 import com.example.playback.VideoQualityPreference
+import com.example.security.AppLockMethod
+import com.example.security.AppLockSettings
+import com.example.settings.AppThemeMode
+import com.example.settings.AppUserSettings
+import com.example.settings.AppUserSettingsCodec
+import com.example.settings.ThemePresets
+import com.example.settings.isArgbDark
 import com.example.ui.strings.AppLanguage
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.flow.Flow
@@ -244,6 +251,12 @@ class AppPreferences(private val context: Context) {
     private val syncImportHistoryJsonKey = stringPreferencesKey("sync_import_history_json")
     private val savedUpdateApkUrlKey = stringPreferencesKey("saved_update_apk_url")
     private val savedUpdateSha256Key = stringPreferencesKey("saved_update_sha256")
+    private val readyUpdateVersionCodeKey = longPreferencesKey("ready_update_version_code")
+    private val readyUpdateVersionNameKey = stringPreferencesKey("ready_update_version_name")
+    private val readyUpdateUrlKey = stringPreferencesKey("ready_update_url")
+    private val readyUpdateSha256Key = stringPreferencesKey("ready_update_sha256")
+    private val readyUpdateFilePathKey = stringPreferencesKey("ready_update_file_path")
+    private val updateHistoryJsonKey = stringPreferencesKey("app_update_history_json")
     private val customLiveChannelsKey = stringPreferencesKey("custom_live_channels_json")
     private val xtreamServerUrlKey = stringPreferencesKey("xtream_server_url")
     private val xtreamUsernameKey = stringPreferencesKey("xtream_username")
@@ -251,6 +264,17 @@ class AppPreferences(private val context: Context) {
     private val cachedAdminVerifiedAtMsKey = longPreferencesKey("cached_admin_verified_at_ms")
     private val cachedCatalogTotalKey = longPreferencesKey("cached_catalog_total")
     private val cachedCatalogPlayableKey = longPreferencesKey("cached_catalog_playable")
+    private val appLockEnabledKey = booleanPreferencesKey("app_lock_enabled")
+    private val appLockMethodKey = stringPreferencesKey("app_lock_method")
+    private val appLockPinHashKey = stringPreferencesKey("app_lock_pin_hash")
+    private val appLockPatternHashKey = stringPreferencesKey("app_lock_pattern_hash")
+    private val appLockBiometricEnabledKey = booleanPreferencesKey("app_lock_biometric_enabled")
+    private val appLockOnBackgroundKey = booleanPreferencesKey("app_lock_on_background")
+    private val authSessionUidKey = stringPreferencesKey("auth_session_uid")
+    private val authSessionSignedInAtMsKey = longPreferencesKey("auth_session_signed_in_at_ms")
+    private val dailyOtpDayKey = stringPreferencesKey("daily_otp_day_key")
+    private val dailyOtpUsedCountKey = longPreferencesKey("daily_otp_used_count")
+    private val userSettingsJsonKey = stringPreferencesKey("user_settings_json")
 
     private val safeDataFlow: Flow<Preferences> = context.dataStore.data.catch { err ->
         if (err is IOException) {
@@ -262,6 +286,18 @@ class AppPreferences(private val context: Context) {
 
     val darkModeFlow: Flow<Boolean> = safeDataFlow.map { prefs ->
         prefs[darkModeKey] ?: true
+    }
+
+    val userSettingsFlow: Flow<AppUserSettings> = safeDataFlow.map { prefs ->
+        val raw = prefs[userSettingsJsonKey]
+        if (raw.isNullOrBlank()) {
+            val legacyDark = prefs[darkModeKey] ?: true
+            AppUserSettings(
+                themeMode = if (legacyDark) AppThemeMode.DARK else AppThemeMode.LIGHT
+            )
+        } else {
+            AppUserSettingsCodec.decode(raw)
+        }
     }
 
     val languageFlow: Flow<AppLanguage> = safeDataFlow.map { prefs ->
@@ -307,6 +343,28 @@ class AppPreferences(private val context: Context) {
         prefs[lastTopLevelRouteKey] ?: "home"
     }
 
+    val appLockSettingsFlow: Flow<AppLockSettings> = safeDataFlow.map { prefs ->
+        AppLockSettings(
+            enabled = prefs[appLockEnabledKey] ?: false,
+            method = AppLockMethod.fromKey(prefs[appLockMethodKey]),
+            pinHash = prefs[appLockPinHashKey].orEmpty(),
+            patternHash = prefs[appLockPatternHashKey].orEmpty(),
+            biometricEnabled = prefs[appLockBiometricEnabledKey] ?: false,
+            lockOnBackground = prefs[appLockOnBackgroundKey] ?: true
+        )
+    }
+
+    val authSessionFlow: Flow<Pair<String, Long>> = safeDataFlow.map { prefs ->
+        prefs[authSessionUidKey].orEmpty() to (prefs[authSessionSignedInAtMsKey] ?: 0L).coerceAtLeast(0L)
+    }
+
+    val dailyOtpQuotaFlow: Flow<com.example.data.repository.DailyOtpQuotaStatus> = safeDataFlow.map { prefs ->
+        com.example.data.repository.SessionAndQuotaPolicy.evaluateDailyOtpQuota(
+            storedDayKey = prefs[dailyOtpDayKey].orEmpty(),
+            storedCount = (prefs[dailyOtpUsedCountKey] ?: 0L).toInt()
+        )
+    }
+
     val lastAutoSyncTimeMsFlow: Flow<Long> = safeDataFlow.map { prefs ->
         prefs[lastAutoSyncTimeMsKey] ?: 0L
     }
@@ -317,6 +375,26 @@ class AppPreferences(private val context: Context) {
 
     val savedUpdateSha256Flow: Flow<String> = safeDataFlow.map { prefs ->
         prefs[savedUpdateSha256Key].orEmpty()
+    }
+
+    val cachedReadyUpdateFlow: Flow<CachedReadyUpdateRecord?> = safeDataFlow.map { prefs ->
+        val versionCode = (prefs[readyUpdateVersionCodeKey] ?: 0L).toInt()
+        val filePath = prefs[readyUpdateFilePathKey].orEmpty()
+        if (versionCode <= 0 || filePath.isBlank()) {
+            null
+        } else {
+            CachedReadyUpdateRecord(
+                versionCode = versionCode,
+                versionName = prefs[readyUpdateVersionNameKey].orEmpty(),
+                updateUrl = prefs[readyUpdateUrlKey].orEmpty(),
+                sha256 = prefs[readyUpdateSha256Key].orEmpty(),
+                filePath = filePath
+            )
+        }
+    }
+
+    val updateHistoryFlow: Flow<List<AppUpdateHistoryEntry>> = safeDataFlow.map { prefs ->
+        UpdateHistoryCodec.decode(prefs[updateHistoryJsonKey])
     }
 
     val customLiveChannelsFlow: Flow<List<Channel>> = safeDataFlow.map { prefs ->
@@ -367,6 +445,73 @@ class AppPreferences(private val context: Context) {
     suspend fun setDarkMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[darkModeKey] = enabled
+            val raw = prefs[userSettingsJsonKey]
+            if (!raw.isNullOrBlank()) {
+                val decoded = AppUserSettingsCodec.decode(raw)
+                val targetMode = if (enabled) AppThemeMode.DARK else AppThemeMode.LIGHT
+                prefs[userSettingsJsonKey] = AppUserSettingsCodec.encode(decoded.copy(themeMode = targetMode))
+            }
+        }
+    }
+
+    suspend fun saveUserSettings(settings: AppUserSettings) {
+        context.dataStore.edit { prefs ->
+            prefs[userSettingsJsonKey] = AppUserSettingsCodec.encode(settings)
+            when (settings.themeMode) {
+                AppThemeMode.LIGHT -> prefs[darkModeKey] = false
+                AppThemeMode.DARK, AppThemeMode.AMOLED -> prefs[darkModeKey] = true
+                AppThemeMode.CUSTOM -> prefs[darkModeKey] = isArgbDark(settings.customBackgroundArgb)
+                AppThemeMode.SYSTEM, AppThemeMode.DYNAMIC -> Unit
+            }
+        }
+    }
+
+    suspend fun updateUserSettings(transform: (AppUserSettings) -> AppUserSettings) {
+        context.dataStore.edit { prefs ->
+            val current = prefs[userSettingsJsonKey]?.takeIf { it.isNotBlank() }?.let {
+                AppUserSettingsCodec.decode(it)
+            } ?: AppUserSettings(
+                themeMode = if (prefs[darkModeKey] ?: true) AppThemeMode.DARK else AppThemeMode.LIGHT
+            )
+            val updated = transform(current)
+            prefs[userSettingsJsonKey] = AppUserSettingsCodec.encode(updated)
+            when (updated.themeMode) {
+                AppThemeMode.LIGHT -> prefs[darkModeKey] = false
+                AppThemeMode.DARK, AppThemeMode.AMOLED -> prefs[darkModeKey] = true
+                AppThemeMode.CUSTOM -> prefs[darkModeKey] = isArgbDark(updated.customBackgroundArgb)
+                AppThemeMode.SYSTEM, AppThemeMode.DYNAMIC -> Unit
+            }
+        }
+    }
+
+    suspend fun resetAppearanceOnly() {
+        updateUserSettings { current ->
+            current.copy(
+                themeMode = AppThemeMode.DARK,
+                customPresetId = ThemePresets.ElectricCobalt.id,
+                customPrimaryArgb = ThemePresets.ElectricCobalt.primaryArgb,
+                customSecondaryArgb = ThemePresets.ElectricCobalt.secondaryArgb,
+                customAccentArgb = ThemePresets.ElectricCobalt.accentArgb,
+                customBackgroundArgb = ThemePresets.ElectricCobalt.backgroundArgb,
+                customCardArgb = ThemePresets.ElectricCobalt.cardArgb,
+                customTextArgb = ThemePresets.ElectricCobalt.textArgb,
+                customNavBarArgb = ThemePresets.ElectricCobalt.navBarArgb
+            )
+        }
+    }
+
+    /**
+     * Resets ONLY customization & UI preferences back to safe defaults.
+     * Strictly preserves Auth sessions, Firebase data, Room 30K+ catalog counts,
+     * App Lock credentials, Favorites, Watch History, Custom Playlists, and Update History.
+     */
+    suspend fun resetAllSafePreferences() {
+        context.dataStore.edit { prefs ->
+            prefs[userSettingsJsonKey] = AppUserSettingsCodec.encode(AppUserSettings())
+            prefs[darkModeKey] = true
+            prefs[languageKey] = AppLanguage.EN.code
+            prefs[backgroundPlayKey] = true
+            prefs[preferredQualityKey] = VideoQualityPreference.AUTO.key
         }
     }
 
@@ -555,6 +700,69 @@ class AppPreferences(private val context: Context) {
         }
     }
 
+    suspend fun saveCachedReadyUpdate(record: CachedReadyUpdateRecord) {
+        context.dataStore.edit { prefs ->
+            prefs[readyUpdateVersionCodeKey] = record.versionCode.toLong()
+            prefs[readyUpdateVersionNameKey] = record.versionName.trim()
+            prefs[readyUpdateUrlKey] = record.updateUrl.trim()
+            prefs[readyUpdateSha256Key] = record.sha256.trim().lowercase()
+            prefs[readyUpdateFilePathKey] = record.filePath
+        }
+    }
+
+    suspend fun clearCachedReadyUpdate() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(readyUpdateVersionCodeKey)
+            prefs.remove(readyUpdateVersionNameKey)
+            prefs.remove(readyUpdateUrlKey)
+            prefs.remove(readyUpdateSha256Key)
+            prefs.remove(readyUpdateFilePathKey)
+        }
+    }
+
+    suspend fun recordUpdateHistoryEvent(entry: AppUpdateHistoryEntry) {
+        if (entry.newVersionCode <= 0 || entry.newVersionLabel.isBlank()) return
+        context.dataStore.edit { prefs ->
+            val current = UpdateHistoryCodec.decode(prefs[updateHistoryJsonKey]).toMutableList()
+            val existingIdx = current.indexOfFirst { it.newVersionCode == entry.newVersionCode }
+            if (existingIdx >= 0) {
+                val existing = current[existingIdx]
+                // Preserve original previousVersionLabel if already captured unless newer entry has a valid one
+                val prevVer = existing.previousVersionLabel.ifBlank { entry.previousVersionLabel }
+                current.removeAt(existingIdx)
+                current.add(0, entry.copy(previousVersionLabel = prevVer))
+            } else {
+                current.add(0, entry)
+            }
+            prefs[updateHistoryJsonKey] = UpdateHistoryCodec.encode(current)
+        }
+    }
+
+    suspend fun markVersionInstalledInHistory(
+        currentVersionCode: Int,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
+        if (currentVersionCode <= 0) return
+        context.dataStore.edit { prefs ->
+            val current = UpdateHistoryCodec.decode(prefs[updateHistoryJsonKey])
+            if (current.isEmpty()) return@edit
+            var changed = false
+            val updated = current.map { item ->
+                if (item.newVersionCode in 1..currentVersionCode &&
+                    !item.status.equals("Installed", ignoreCase = true)
+                ) {
+                    changed = true
+                    item.copy(status = "Installed", updatedAtMs = maxOf(item.updatedAtMs, nowMs))
+                } else {
+                    item
+                }
+            }
+            if (changed) {
+                prefs[updateHistoryJsonKey] = UpdateHistoryCodec.encode(updated)
+            }
+        }
+    }
+
     suspend fun saveCustomLiveChannels(channels: List<Channel>) {
         context.dataStore.edit { prefs ->
             prefs[customLiveChannelsKey] = GuestLocalStorageCodec.encodeCustomChannels(channels)
@@ -599,6 +807,157 @@ class AppPreferences(private val context: Context) {
             prefs[cachedCatalogTotalKey] = safeTotal
             prefs[cachedCatalogPlayableKey] = safePlayable
         }
+    }
+
+    suspend fun saveAppLockPin(pinHash: String, enableLock: Boolean = true, enableBiometricFallback: Boolean? = null) {
+        context.dataStore.edit { prefs ->
+            prefs[appLockPinHashKey] = pinHash
+            if (enableLock) {
+                prefs[appLockEnabledKey] = true
+                prefs[appLockMethodKey] = AppLockMethod.PIN.key
+            }
+            if (enableBiometricFallback != null) {
+                prefs[appLockBiometricEnabledKey] = enableBiometricFallback
+            }
+        }
+    }
+
+    suspend fun saveAppLockPattern(patternHash: String, enableLock: Boolean = true, enableBiometricFallback: Boolean? = null) {
+        context.dataStore.edit { prefs ->
+            prefs[appLockPatternHashKey] = patternHash
+            if (enableLock) {
+                prefs[appLockEnabledKey] = true
+                prefs[appLockMethodKey] = AppLockMethod.PATTERN.key
+            }
+            if (enableBiometricFallback != null) {
+                prefs[appLockBiometricEnabledKey] = enableBiometricFallback
+            }
+        }
+    }
+
+    suspend fun setAppLockBiometricMethod(biometricEnabled: Boolean, enableAsPrimary: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[appLockBiometricEnabledKey] = biometricEnabled
+            if (enableAsPrimary && biometricEnabled) {
+                prefs[appLockEnabledKey] = true
+                prefs[appLockMethodKey] = AppLockMethod.BIOMETRIC.key
+            }
+        }
+    }
+
+    suspend fun setAppLockMethod(method: AppLockMethod) {
+        context.dataStore.edit { prefs ->
+            prefs[appLockMethodKey] = method.key
+            prefs[appLockEnabledKey] = method != AppLockMethod.NONE
+        }
+    }
+
+    suspend fun setAppLockOnBackground(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[appLockOnBackgroundKey] = enabled
+        }
+    }
+
+    suspend fun disableAppLock() {
+        context.dataStore.edit { prefs ->
+            prefs[appLockEnabledKey] = false
+            prefs[appLockMethodKey] = AppLockMethod.NONE.key
+            prefs[appLockBiometricEnabledKey] = false
+            prefs.remove(appLockPinHashKey)
+            prefs.remove(appLockPatternHashKey)
+        }
+    }
+
+    suspend fun recordAuthSessionSignIn(uid: String, signedInAtMs: Long = System.currentTimeMillis()) {
+        val cleanUid = uid.trim()
+        if (cleanUid.isEmpty()) return
+        context.dataStore.edit { prefs ->
+            prefs[authSessionUidKey] = cleanUid
+            prefs[authSessionSignedInAtMsKey] = signedInAtMs.coerceAtLeast(1L)
+        }
+    }
+
+    suspend fun clearAuthSession() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(authSessionUidKey)
+            prefs.remove(authSessionSignedInAtMsKey)
+        }
+    }
+
+    suspend fun recordDailyPhoneOtpAttempt(nowMs: Long = System.currentTimeMillis()): com.example.data.repository.DailyOtpQuotaStatus {
+        val today = com.example.data.repository.SessionAndQuotaPolicy.currentDayKey(nowMs)
+        var updatedCount = 0
+        context.dataStore.edit { prefs ->
+            val current = com.example.data.repository.SessionAndQuotaPolicy.evaluateDailyOtpQuota(
+                storedDayKey = prefs[dailyOtpDayKey].orEmpty(),
+                storedCount = (prefs[dailyOtpUsedCountKey] ?: 0L).toInt(),
+                todayKey = today
+            )
+            updatedCount = current.usedCount + 1
+            prefs[dailyOtpDayKey] = today
+            prefs[dailyOtpUsedCountKey] = updatedCount.toLong()
+        }
+        return com.example.data.repository.DailyOtpQuotaStatus(dayKey = today, usedCount = updatedCount)
+    }
+}
+
+data class CachedReadyUpdateRecord(
+    val versionCode: Int,
+    val versionName: String,
+    val updateUrl: String,
+    val sha256: String,
+    val filePath: String
+)
+
+data class AppUpdateHistoryEntry(
+    val previousVersionLabel: String,
+    val newVersionLabel: String,
+    val newVersionCode: Int,
+    val updatedAtMs: Long,
+    val status: String
+)
+
+object UpdateHistoryCodec {
+    private const val MAX_HISTORY_ITEMS = 20
+
+    fun encode(entries: List<AppUpdateHistoryEntry>): String {
+        val arr = JSONArray()
+        entries.take(MAX_HISTORY_ITEMS).forEach { entry ->
+            arr.put(
+                JSONObject()
+                    .put("prev", entry.previousVersionLabel.take(48))
+                    .put("next", entry.newVersionLabel.take(48))
+                    .put("code", entry.newVersionCode)
+                    .put("ts", entry.updatedAtMs)
+                    .put("status", entry.status.take(40))
+            )
+        }
+        return arr.toString()
+    }
+
+    fun decode(raw: String?): List<AppUpdateHistoryEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            val out = ArrayList<AppUpdateHistoryEntry>(arr.length())
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val code = obj.optInt("code", 0)
+                val next = obj.optString("next").trim()
+                val status = obj.optString("status").trim()
+                if (code <= 0 || next.isEmpty() || status.isEmpty()) continue
+                out.add(
+                    AppUpdateHistoryEntry(
+                        previousVersionLabel = obj.optString("prev").trim(),
+                        newVersionLabel = next,
+                        newVersionCode = code,
+                        updatedAtMs = obj.optLong("ts", 0L).coerceAtLeast(0L),
+                        status = status
+                    )
+                )
+            }
+            out
+        }.getOrDefault(emptyList())
     }
 }
 

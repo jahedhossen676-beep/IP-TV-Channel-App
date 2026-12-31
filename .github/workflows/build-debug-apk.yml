@@ -8,6 +8,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: build-debug-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -272,27 +276,26 @@ jobs:
           fi
 
       - name: Run Kotlin compilation and unit tests
+        id: test_build
         shell: bash
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
-        run: ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon --stacktrace --console=plain
-
-      - name: Upload unit test report on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: unit-test-report
-          if-no-files-found: ignore
-          path: app/build/reports/tests/testDebugUnitTest/
+        run: |
+          set -o pipefail
+          mkdir -p .ci-logs
+          ./gradlew :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon --stacktrace --console=plain 2>&1 | tee .ci-logs/compile-and-test.log
 
       - name: Verify Firebase configuration before APK build
+        id: verify_firebase
         shell: bash
         run: |
           set -euo pipefail
+          mkdir -p .ci-logs
           if [ ! -s app/google-services.json ]; then
-            echo "ERROR: app/google-services.json is missing for this GitHub Actions APK build."
-            echo "Without app/google-services.json, the installed APK will show 'Startup Configuration Missing' and Firebase/Google Sign-In cannot initialize."
-            echo "Fix: Add repository secret GOOGLE_SERVICES_JSON_BASE64 in GitHub Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            {
+              echo "ERROR: app/google-services.json is missing for this GitHub Actions APK build."
+              echo "Fix: Add repository secret GOOGLE_SERVICES_JSON_BASE64 in GitHub Settings -> Secrets and variables -> Actions, then re-run this workflow."
+            } | tee .ci-logs/firebase-config-error.log
             exit 1
           fi
           python3 - <<'PY'
@@ -307,10 +310,14 @@ jobs:
           PY
 
       - name: Build Debug APK
+        id: assemble_apk
         shell: bash
         env:
           GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx3g -Dfile.encoding=UTF-8"
-        run: ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain
+        run: |
+          set -o pipefail
+          mkdir -p .ci-logs
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace --console=plain 2>&1 | tee .ci-logs/assemble-debug.log
 
       - name: Verify Firebase resources in built APK
         shell: bash
@@ -323,7 +330,7 @@ jobs:
           fi
           echo "Verified Firebase resources generated into Debug APK build ($GS_VALUES)."
 
-      - name: Extract version info and SHA-256
+      - name: Verify APK metadata, SHA-256 and write Build Report
         id: meta
         shell: bash
         run: |
@@ -331,50 +338,430 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           META_PATH="app/build/outputs/apk/debug/output-metadata.json"
           SHA_FILE="app/build/outputs/apk/debug/app-debug.apk.sha256"
+          REPORT_FILE="app/build/outputs/apk/debug/build-report.md"
 
           test -s "$APK_PATH"
           test -s "$META_PATH"
 
-          VER_NAME=$(python3 -c "import json; print(json.load(open('$META_PATH'))['elements'][0]['versionName'])")
-          VER_CODE=$(python3 -c "import json; print(json.load(open('$META_PATH'))['elements'][0]['versionCode'])")
-          SHA256=$(sha256sum "$APK_PATH" | awk '{print $1}')
-          SIZE=$(ls -lh "$APK_PATH" | awk '{print $5}')
-          TAG="v${VER_NAME}-b${VER_CODE}"
+          eval "$(python3 - <<'PY'
+          import json, re, sys
+          meta = json.load(open("app/build/outputs/apk/debug/output-metadata.json", "r", encoding="utf-8"))
+          app_id = str(meta.get("applicationId", "")).strip()
+          if app_id != "com.aistudio.iptvchannel.rxkwzp":
+              print(f"ERROR: Unexpected applicationId in output-metadata.json: {app_id}", file=sys.stderr)
+              sys.exit(1)
+          elements = meta.get("elements") or []
+          if not elements:
+              print("ERROR: No APK elements found in output-metadata.json", file=sys.stderr)
+              sys.exit(1)
+          el = elements[0]
+          ver_name = str(el.get("versionName", "")).strip()
+          ver_code = int(el.get("versionCode", 0))
+          out_file = str(el.get("outputFile", "")).strip()
+          if not ver_name or not re.fullmatch(r"[A-Za-z0-9._-]+", ver_name):
+              print(f"ERROR: Invalid versionName: {ver_name!r}", file=sys.stderr)
+              sys.exit(1)
+          if ver_code < 1:
+              print(f"ERROR: Invalid versionCode: {ver_code}", file=sys.stderr)
+              sys.exit(1)
+          if out_file != "app-debug.apk":
+              print(f"ERROR: Unexpected outputFile: {out_file!r}", file=sys.stderr)
+              sys.exit(1)
+          print(f'VER_NAME="{ver_name}"')
+          print(f'VER_CODE="{ver_code}"')
+          PY
+          )"
 
+          AAPT2_BIN=$(find "${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}/build-tools" -maxdepth 2 -type f -name aapt2 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$AAPT2_BIN" ] && [ -x "$AAPT2_BIN" ]; then
+            BADGING=$("$AAPT2_BIN" dump badging "$APK_PATH" | head -n 1 || true)
+            echo "APK badging: $BADGING"
+            if [[ "$BADGING" != *"name='com.aistudio.iptvchannel.rxkwzp'"* ]] || \
+               [[ "$BADGING" != *"versionCode='${VER_CODE}'"* ]] || \
+               [[ "$BADGING" != *"versionName='${VER_NAME}'"* ]]; then
+              echo "ERROR: Built APK manifest metadata mismatch against output-metadata.json."
+              exit 1
+            fi
+          fi
+
+          SHA256=$(sha256sum "$APK_PATH" | awk '{print tolower($1)}')
+          if ! echo "$SHA256" | grep -Eq '^[0-9a-f]{64}$'; then
+            echo "ERROR: Computed invalid SHA-256 digest: $SHA256"
+            exit 1
+          fi
           echo "$SHA256  app-debug.apk" > "$SHA_FILE"
+          (cd app/build/outputs/apk/debug && sha256sum -c app-debug.apk.sha256)
+
+          SIZE_BYTES=$(stat -c '%s' "$APK_PATH")
+          SIZE_HUMAN=$(awk -v b="$SIZE_BYTES" 'BEGIN { printf "%.2f MB", b / 1048576 }')
+          BASE_TAG="v${VER_NAME}-b${VER_CODE}"
+
+          cat > "$REPORT_FILE" <<EOF
+          # Debug APK Build Report
+
+          - **Build Status:** SUCCESS
+          - **Repository:** ${GITHUB_REPOSITORY}
+          - **Branch:** ${GITHUB_REF_NAME}
+          - **Commit:** ${GITHUB_SHA}
+          - **Application ID:** com.aistudio.iptvchannel.rxkwzp
+          - **Version Name:** ${VER_NAME}
+          - **Version Code:** ${VER_CODE}
+          - **File Size:** ${SIZE_HUMAN} (${SIZE_BYTES} bytes)
+          - **SHA-256 Checksum (verified):** \`${SHA256}\`
+          - **Artifact Name:** \`app-debug-apk\`
+          EOF
+
+          cat "$REPORT_FILE" >> "$GITHUB_STEP_SUMMARY"
 
           echo "version_name=$VER_NAME" >> "$GITHUB_OUTPUT"
           echo "version_code=$VER_CODE" >> "$GITHUB_OUTPUT"
           echo "sha256=$SHA256" >> "$GITHUB_OUTPUT"
-          echo "size=$SIZE" >> "$GITHUB_OUTPUT"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          echo "Built $APK_PATH ($SIZE) - $TAG - SHA-256: $SHA256"
+          echo "size=$SIZE_HUMAN" >> "$GITHUB_OUTPUT"
+          echo "size_bytes=$SIZE_BYTES" >> "$GITHUB_OUTPUT"
+          echo "base_tag=$BASE_TAG" >> "$GITHUB_OUTPUT"
+          echo "Verified APK ($SIZE_HUMAN / $SIZE_BYTES bytes) - $BASE_TAG - SHA-256: $SHA256"
 
       - name: Upload APK as workflow artifact
         uses: actions/upload-artifact@v4
         with:
           name: app-debug-apk
+          retention-days: 30
           if-no-files-found: error
           path: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/output-metadata.json
             app/build/outputs/apk/debug/app-debug.apk.sha256
+            app/build/outputs/apk/debug/build-report.md
 
-      - name: Publish GitHub Release with direct HTTPS APK link
+      - name: Plan safe GitHub Release without overwriting existing versions
+        id: release_plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BASE_TAG: ${{ steps.meta.outputs.base_tag }}
+          VER_NAME: ${{ steps.meta.outputs.version_name }}
+          VER_CODE: ${{ steps.meta.outputs.version_code }}
+          APK_SHA256: ${{ steps.meta.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-logs
+          python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          base_tag = os.environ["BASE_TAG"]
+          ver_name = os.environ["VER_NAME"]
+          ver_code = os.environ["VER_CODE"]
+          apk_sha = os.environ["APK_SHA256"].strip().lower()
+          run_num = os.environ.get("GITHUB_RUN_NUMBER", "1")
+          run_att = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          def api_get(url):
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "Accept": "application/vnd.github+json",
+                      "Authorization": f"Bearer {token}",
+                      "User-Agent": "IP-TV-Channel-App-CI",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=20) as resp:
+                      return resp.status, json.loads(resp.read().decode("utf-8"))
+              except urllib.error.HTTPError as e:
+                  return e.code, None
+
+          def extract_release_sha256(rel):
+              for asset in rel.get("assets") or []:
+                  if asset.get("name") == "app-debug.apk":
+                      digest = str(asset.get("digest") or "").strip().lower()
+                      if digest.startswith("sha256:") and re.fullmatch(r"[0-9a-f]{64}", digest[7:]):
+                          return digest[7:]
+              body = str(rel.get("body") or "")
+              m = re.search(r"SHA-256[^0-9a-fA-F]*([0-9a-fA-F]{64})", body)
+              if m:
+                  return m.group(1).lower()
+              return ""
+
+          def find_apk_url(rel):
+              for asset in rel.get("assets") or []:
+                  if asset.get("name") == "app-debug.apk" and asset.get("state") == "uploaded":
+                      u = str(asset.get("browser_download_url") or "").strip()
+                      if u.startswith("https://"):
+                          return u
+              return ""
+
+          status, existing = api_get(f"https://api.github.com/repos/{repo}/releases/tags/{base_tag}")
+          if status not in (200, 404):
+              msg = f"ERROR: GitHub Releases API check failed with HTTP {status} for tag {base_tag}."
+              open(".ci-logs/release-plan-error.log", "w", encoding="utf-8").write(msg + "\n")
+              print(msg, file=sys.stderr)
+              sys.exit(1)
+
+          if status == 404 or existing is None:
+              should_publish = "true"
+              action_mode = "create_new"
+              release_tag = base_tag
+              release_name = f"IP TV Channel v{ver_name} (build {ver_code})"
+              notice = "New Release tag matches versionCode and versionName."
+          else:
+              existing_sha = extract_release_sha256(existing)
+              existing_url = find_apk_url(existing)
+              if existing_sha == apk_sha and existing_url:
+                  should_publish = "false"
+                  action_mode = "skip_identical"
+                  release_tag = base_tag
+                  release_name = str(existing.get("name") or f"IP TV Channel v{ver_name} (build {ver_code})")
+                  notice = f"Release {base_tag} already exists with identical APK SHA-256; skipped duplicate Release."
+              else:
+                  # Preserve the existing Release untouched; publish a distinct revision tag
+                  candidate_tag = f"{base_tag}-r{run_num}-{apk_sha[:8]}"
+                  s2, _ = api_get(f"https://api.github.com/repos/{repo}/releases/tags/{candidate_tag}")
+                  if s2 == 200:
+                      candidate_tag = f"{base_tag}-r{run_num}a{run_att}-{apk_sha[:8]}"
+                  should_publish = "true"
+                  action_mode = "create_revision"
+                  release_tag = candidate_tag
+                  release_name = f"IP TV Channel v{ver_name} (build {ver_code}, rev {run_num})"
+                  notice = (
+                      f"Existing Release {base_tag} has a different APK and was preserved untouched. "
+                      f"Published as new revision tag {candidate_tag}. Bump versionCode in app/build.gradle.kts for clean in-app upgrades."
+                  )
+
+          with open(out_path, "a", encoding="utf-8") as f:
+              f.write(f"should_publish={should_publish}\n")
+              f.write(f"action_mode={action_mode}\n")
+              f.write(f"release_tag={release_tag}\n")
+              f.write(f"release_name={release_name}\n")
+              f.write(f"notice={notice}\n")
+          print(f"Release plan: action_mode={action_mode}, release_tag={release_tag}")
+          PY
+
+      - name: Publish GitHub Release with APK asset
+        id: gh_release
+        if: steps.release_plan.outputs.should_publish == 'true'
+        continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: "IP TV Channel v${{ steps.meta.outputs.version_name }} (build ${{ steps.meta.outputs.version_code }})"
+          tag_name: ${{ steps.release_plan.outputs.release_tag }}
+          name: ${{ steps.release_plan.outputs.release_name }}
           make_latest: 'true'
+          fail_on_unmatched_files: true
           body: |
-            **Debug APK Ready for Direct Download & In-App Auto Update**
+            **Debug APK Release**
 
+            - **Build Status:** `SUCCESS`
+            - **Application ID:** `com.aistudio.iptvchannel.rxkwzp`
             - **Version Name:** `${{ steps.meta.outputs.version_name }}`
             - **Version Code:** `${{ steps.meta.outputs.version_code }}`
-            - **File Size:** `${{ steps.meta.outputs.size }}`
+            - **File Size:** `${{ steps.meta.outputs.size }}` (`${{ steps.meta.outputs.size_bytes }}` bytes)
             - **SHA-256 Checksum:** `${{ steps.meta.outputs.sha256 }}`
-            - **Direct HTTPS APK URL:** `https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}/app-debug.apk`
+            - **Release Note:** ${{ steps.release_plan.outputs.notice }}
           files: |
             app/build/outputs/apk/debug/app-debug.apk
             app/build/outputs/apk/debug/output-metadata.json
             app/build/outputs/apk/debug/app-debug.apk.sha256
+            app/build/outputs/apk/debug/build-report.md
+
+      - name: Verify published Release and report real browser_download_url
+        id: verify_release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHOULD_PUBLISH: ${{ steps.release_plan.outputs.should_publish }}
+          ACTION_MODE: ${{ steps.release_plan.outputs.action_mode }}
+          RELEASE_TAG: ${{ steps.release_plan.outputs.release_tag }}
+          RELEASE_OUTCOME: ${{ steps.gh_release.outcome }}
+          EXPECTED_SIZE: ${{ steps.meta.outputs.size_bytes }}
+          APK_SHA256: ${{ steps.meta.outputs.sha256 }}
+          RELEASE_NOTICE: ${{ steps.release_plan.outputs.notice }}
+        run: |
+          set -euo pipefail
+          mkdir -p .ci-logs
+          python3 - <<'PY'
+          import json, os, sys, urllib.error, urllib.request
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          token = os.environ["GH_TOKEN"]
+          should_publish = os.environ["SHOULD_PUBLISH"]
+          action_mode = os.environ["ACTION_MODE"]
+          release_tag = os.environ["RELEASE_TAG"]
+          release_outcome = os.environ.get("RELEASE_OUTCOME", "")
+          expected_size = int(os.environ["EXPECTED_SIZE"])
+          apk_sha = os.environ["APK_SHA256"]
+          notice = os.environ.get("RELEASE_NOTICE", "")
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+
+          def write_summary(lines):
+              text = "\n".join(lines) + "\n"
+              if summary_path:
+                  with open(summary_path, "a", encoding="utf-8") as f:
+                      f.write(text)
+              print(text)
+
+          if should_publish == "true" and release_outcome != "success":
+              err_msg = (
+                  f"GitHub Release publish step failed (outcome={release_outcome}) for tag {release_tag}. "
+                  "No APK download URL is available. Verify Settings -> Actions -> General -> Workflow permissions allows Read and write permissions. "
+                  "(Workflow Artifact 'app-debug-apk' remains downloadable from this run.)"
+              )
+              open(".ci-logs/release-error.log", "w", encoding="utf-8").write(err_msg + "\n")
+              write_summary([
+                  "",
+                  "## Release Publication Status",
+                  "- **Release Status:** FAILED",
+                  f"- **Target Tag:** `{release_tag}`",
+                  "- **APK Download URL:** Not available (Release upload failed)",
+                  f"- **Action Required:** {err_msg}",
+              ])
+              sys.exit(1)
+
+          req = urllib.request.Request(
+              f"https://api.github.com/repos/{repo}/releases/tags/{release_tag}",
+              headers={
+                  "Accept": "application/vnd.github+json",
+                  "Authorization": f"Bearer {token}",
+                  "User-Agent": "IP-TV-Channel-App-CI",
+              },
+          )
+          try:
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  rel = json.loads(resp.read().decode("utf-8"))
+          except Exception as exc:
+              err_msg = f"Failed to verify Release {release_tag} via GitHub API ({type(exc).__name__}). No download link will be shown."
+              open(".ci-logs/release-error.log", "w", encoding="utf-8").write(err_msg + "\n")
+              write_summary([
+                  "",
+                  "## Release Publication Status",
+                  "- **Release Status:** FAILED",
+                  f"- **Reason:** {err_msg}",
+              ])
+              sys.exit(1)
+
+          apk_asset = None
+          for asset in rel.get("assets") or []:
+              if asset.get("name") == "app-debug.apk":
+                  apk_asset = asset
+                  break
+
+          if not apk_asset or rel.get("draft") is True or apk_asset.get("state") != "uploaded":
+              err_msg = f"Release {release_tag} exists without a finalized uploaded app-debug.apk asset."
+              open(".ci-logs/release-error.log", "w", encoding="utf-8").write(err_msg + "\n")
+              write_summary([
+                  "",
+                  "## Release Publication Status",
+                  "- **Release Status:** FAILED",
+                  f"- **Reason:** {err_msg}",
+              ])
+              sys.exit(1)
+
+          asset_size = int(apk_asset.get("size") or 0)
+          if should_publish == "true" and asset_size != expected_size:
+              err_msg = f"Uploaded Release APK size mismatch ({asset_size} vs built {expected_size} bytes)."
+              open(".ci-logs/release-error.log", "w", encoding="utf-8").write(err_msg + "\n")
+              write_summary([
+                  "",
+                  "## Release Publication Status",
+                  "- **Release Status:** FAILED",
+                  f"- **Reason:** {err_msg}",
+              ])
+              sys.exit(1)
+
+          real_url = str(apk_asset.get("browser_download_url") or "").strip()
+          if not real_url.startswith("https://"):
+              err_msg = "GitHub API returned an invalid non-HTTPS browser_download_url."
+              open(".ci-logs/release-error.log", "w", encoding="utf-8").write(err_msg + "\n")
+              sys.exit(1)
+
+          status_label = {
+              "create_new": "PUBLISHED",
+              "create_revision": "PUBLISHED_REVISION (Previous Release Preserved)",
+              "skip_identical": "REUSED_EXISTING (Identical Version & SHA-256 Already Published)",
+          }.get(action_mode, "PUBLISHED")
+
+          write_summary([
+              "",
+              "## Verified GitHub Release Asset",
+              f"- **Release Status:** {status_label}",
+              f"- **Release Tag:** `{release_tag}`",
+              f"- **Release Page:** {rel.get('html_url', '')}",
+              f"- **Verified Asset Size:** {asset_size} bytes",
+              f"- **Verified SHA-256:** `{apk_sha}`",
+              f"- **Direct HTTPS APK URL (`browser_download_url`):** {real_url}",
+              f"- **Note:** {notice}",
+          ])
+          print(f"browser_download_url={real_url}", file=open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8"))
+          PY
+
+      - name: Generate detailed Error Report on failure
+        if: failure()
+        shell: bash
+        run: |
+          mkdir -p .ci-logs
+          python3 - <<'PY'
+          import glob, os, xml.etree.ElementTree as ET
+
+          lines = [
+              "# Debug APK Build Error Report",
+              "",
+              f"- **Build Status:** FAILED",
+              f"- **Repository:** {os.environ.get('GITHUB_REPOSITORY', '')}",
+              f"- **Branch:** {os.environ.get('GITHUB_REF_NAME', '')}",
+              f"- **Commit:** {os.environ.get('GITHUB_SHA', '')}",
+              "",
+              "## Failing Unit Tests (if any)",
+          ]
+          test_failures = []
+          for xml_path in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+              try:
+                  root = ET.parse(xml_path).getroot()
+                  for tc in root.findall("testcase"):
+                      err = tc.find("failure")
+                      if err is None:
+                          err = tc.find("error")
+                      if err is not None:
+                          msg = (err.attrib.get("message") or "").splitlines()[0] if err.attrib.get("message") else ""
+                          test_failures.append(f"- `{tc.attrib.get('classname')}.{tc.attrib.get('name')}`: {msg[:240]}")
+              except Exception:
+                  pass
+          if test_failures:
+              lines.extend(test_failures[:30])
+          else:
+              lines.append("- No failed unit test XML entries recorded (failure occurred before or outside unit tests).")
+
+          lines.extend(["", "## Error Log Excerpts"])
+          log_files = sorted(glob.glob(".ci-logs/*.log"))
+          if not log_files:
+              lines.append("- Failure occurred during environment, SDK, or Firebase configuration setup before Gradle logging.")
+          for lf in log_files:
+              lines.append(f"### `{lf}` (tail)")
+              lines.append("```text")
+              try:
+                  with open(lf, "r", encoding="utf-8", errors="replace") as f:
+                      tail = f.read().splitlines()[-80:]
+                  lines.extend(tail)
+              except Exception as exc:
+                  lines.append(f"Could not read log: {type(exc).__name__}")
+              lines.append("```")
+
+          report = "\n".join(lines) + "\n"
+          with open(".ci-logs/error-report.md", "w", encoding="utf-8") as f:
+              f.write(report)
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as f:
+                  f.write(report)
+          PY
+
+      - name: Upload detailed error report and test logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-error-report
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            .ci-logs/
+            app/build/reports/

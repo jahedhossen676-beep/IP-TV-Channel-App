@@ -1,5 +1,6 @@
 package com.example
 
+import android.Manifest
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.app.RemoteAction
@@ -13,9 +14,11 @@ import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
 import android.util.Rational
-import androidx.activity.ComponentActivity
+import androidx.fragment.app.FragmentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -26,6 +29,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -46,19 +50,28 @@ import com.example.data.seed.BundledCatalogAssetLoader
 import com.example.playback.DeviceMemoryProfile
 import com.example.playback.DeviceMemoryTier
 import com.example.playback.PlaybackRuntimeState
+import com.example.security.AppLockSettings
+import com.example.settings.AppUserSettings
 import com.example.ui.navigation.GuestAppShell
 import com.example.ui.navigation.IptvAppShell
 import com.example.ui.screens.auth.AuthScreen
+import com.example.ui.screens.security.AppLockScreen
 import com.example.ui.theme.IpTvChannelTheme
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import android.widget.Toast
 import androidx.compose.runtime.rememberCoroutineScope
 import com.example.ui.viewmodel.GuestViewModel
 import com.example.ui.viewmodel.IptvViewModel
+import com.example.update.AppUpdateBackgroundCoordinator
 import com.example.update.AppUpdateDialog
-import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdateInstaller
+import com.example.update.AppUpdateNotifier
 import com.example.update.AppUpdatePolicy
 import com.example.update.AppUpdateRepository
+import com.example.update.AutoUpdateStage
 import android.util.Log
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -107,11 +120,13 @@ import com.google.firebase.firestore.FirebaseFirestoreSettings
 import com.google.firebase.firestore.PersistentCacheSettings
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
-class MainActivity : ComponentActivity() {
+class MainActivity : FragmentActivity() {
 
     private var pipReceiverRegistered = false
+    private var pendingUpdateNotificationAction by mutableStateOf<String?>(null)
 
     private val pipActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -197,6 +212,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        com.example.data.repository.FirestoreQuotaGuard.attachContext(this)
         val firebaseReady = ensureFirebaseInitialized(this)
         if (firebaseReady) {
             com.example.playback.configureAppCheck(this, intent)
@@ -228,6 +244,7 @@ class MainActivity : ComponentActivity() {
         PlaybackRuntimeState.onStateChangedForPip = {
             runOnUiThread { refreshPipParams() }
         }
+        pendingUpdateNotificationAction = intent?.getStringExtra(AppUpdateNotifier.EXTRA_UPDATE_ACTION)
 
         setContent {
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
@@ -236,8 +253,20 @@ class MainActivity : ComponentActivity() {
                     maxWidth < 840.dp -> WindowWidthSizeClass.Medium
                     else -> WindowWidthSizeClass.Expanded
                 }
-                IpTvRootApp(widthSizeClass = widthSizeClass)
+                IpTvRootApp(
+                    widthSizeClass = widthSizeClass,
+                    pendingUpdateNotificationAction = pendingUpdateNotificationAction,
+                    onConsumeUpdateNotificationAction = { pendingUpdateNotificationAction = null }
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(AppUpdateNotifier.EXTRA_UPDATE_ACTION)?.let { action ->
+            pendingUpdateNotificationAction = action
         }
     }
 
@@ -449,7 +478,9 @@ private fun StartupCrashReportScreen(
 
 @Composable
 private fun IpTvRootApp(
-    widthSizeClass: WindowWidthSizeClass
+    widthSizeClass: WindowWidthSizeClass,
+    pendingUpdateNotificationAction: String? = null,
+    onConsumeUpdateNotificationAction: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var pendingCrashReport by remember(context) {
@@ -484,11 +515,14 @@ private fun IpTvRootApp(
 
     val preferences = remember(context) { AppPreferences(context.applicationContext) }
     val darkMode by preferences.darkModeFlow.collectAsStateWithLifecycle(initialValue = true)
+    val userSettings by preferences.userSettingsFlow.collectAsStateWithLifecycle(initialValue = AppUserSettings())
     val backgroundPlayEnabled by preferences.backgroundPlayFlow.collectAsStateWithLifecycle(initialValue = true)
 
-    LaunchedEffect(backgroundPlayEnabled) {
+    LaunchedEffect(backgroundPlayEnabled, userSettings) {
         PlaybackRuntimeState.backgroundPlayEnabled = backgroundPlayEnabled
+        PlaybackRuntimeState.updateFromSettings(userSettings)
         PlaybackRuntimeState.notifyPipParamsChanged()
+        AppUpdateNotifier.updateNotificationPrefs(userSettings)
     }
 
     var firebaseInitAttempt by remember { mutableIntStateOf(0) }
@@ -504,7 +538,7 @@ private fun IpTvRootApp(
     }
     val auth = authResult.getOrNull()
     if (auth == null) {
-        IpTvChannelTheme(darkTheme = darkMode) {
+        IpTvChannelTheme(darkTheme = darkMode, userSettings = userSettings) {
             FirebaseUnavailableScreen(
                 reason = authResult.exceptionOrNull()?.let { "${it.javaClass.simpleName}: ${it.message.orEmpty()}" },
                 onRetry = { firebaseInitAttempt++ }
@@ -539,66 +573,123 @@ private fun IpTvRootApp(
             Log.w("MainActivity", "Firestore update repository unavailable at startup", err)
         }.getOrNull()
     }
-    var availableUpdate by remember { mutableStateOf<AppUpdateInfo?>(null) }
-    var dismissedUpdateCode by rememberSaveable { mutableIntStateOf(-1) }
-    var showUpdateDialog by remember { mutableStateOf(false) }
-    var latestLiveSyncVersion by remember { mutableStateOf(0L) }
+    val updateCoordinator = remember(context) {
+        AppUpdateBackgroundCoordinator.getInstance(context.applicationContext)
+    }
+    val updateUiState by updateCoordinator.uiState.collectAsStateWithLifecycle()
+    var manualUpdateToastPending by remember { mutableStateOf(false) }
+    var notificationPermissionRequested by rememberSaveable { mutableStateOf(false) }
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ -> }
+
+    var latestLiveSyncVersion by remember { mutableLongStateOf(0L) }
     var liveSyncInitialized by remember { mutableStateOf(false) }
 
-    fun triggerUpdateCheck(manual: Boolean) {
-        val repo = updateRepository ?: run {
-            if (manual) {
-                Toast.makeText(
-                    context,
-                    "Update service is temporarily unavailable.",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-            return
+    val appLockSettings by preferences.appLockSettingsFlow.collectAsStateWithLifecycle(initialValue = AppLockSettings())
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isAppLocked by remember { mutableStateOf(AppLockProcessState.isLocked) }
+    var wentToBackground by remember { mutableStateOf(false) }
+    var biometricPromptOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(appLockSettings.isEffectivelyActive) {
+        if (!AppLockProcessState.evaluatedThisProcess && appLockSettings.isEffectivelyActive) {
+            isAppLocked = true
+            AppLockProcessState.isLocked = true
+            AppLockProcessState.evaluatedThisProcess = true
+        } else if (!appLockSettings.isEffectivelyActive) {
+            isAppLocked = false
+            AppLockProcessState.isLocked = false
         }
-        coroutineScope.launch {
-            val result = repo.fetchLatestUpdate()
-            result.onSuccess { info ->
-                if (info != null && AppUpdatePolicy.isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
-                    availableUpdate = info
-                    val isForced = AppUpdatePolicy.isForceUpdateRequired(BuildConfig.VERSION_CODE, info)
-                    if (manual || isForced || dismissedUpdateCode != info.latestVersionCode) {
-                        showUpdateDialog = true
+    }
+
+    DisposableEffect(lifecycleOwner, appLockSettings.isEffectivelyActive, appLockSettings.lockOnBackground) {
+        val observer = LifecycleEventObserver { _, event ->
+            val inPip = (context as? MainActivity)?.isInPictureInPictureMode == true
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    if (!inPip && !biometricPromptOpen && appLockSettings.isEffectivelyActive && appLockSettings.lockOnBackground) {
+                        wentToBackground = true
                     }
-                } else if (manual) {
+                }
+                Lifecycle.Event.ON_START -> {
+                    if (wentToBackground && appLockSettings.isEffectivelyActive && appLockSettings.lockOnBackground) {
+                        isAppLocked = true
+                        AppLockProcessState.isLocked = true
+                    }
+                    wentToBackground = false
+                    updateCoordinator.refreshInstallPermissionOnResume()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun triggerUpdateButtonAction() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !notificationPermissionRequested &&
+            !AppUpdateNotifier.hasNotificationPermission(context)
+        ) {
+            notificationPermissionRequested = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        val stage = updateUiState.stage
+        if (stage != AutoUpdateStage.READY_TO_INSTALL &&
+            stage != AutoUpdateStage.PERMISSION_REQUIRED &&
+            stage != AutoUpdateStage.DOWNLOADING &&
+            stage != AutoUpdateStage.VERIFYING
+        ) {
+            manualUpdateToastPending = true
+        }
+        updateCoordinator.onUserInstallOrUpdateAction(context) { msg ->
+            Toast.makeText(context, AppUpdatePolicy.sanitizeUserFacingError(msg), Toast.LENGTH_LONG).show()
+        }
+    }
+
+    LaunchedEffect(updateUiState.stage, manualUpdateToastPending) {
+        if (manualUpdateToastPending) {
+            when (updateUiState.stage) {
+                AutoUpdateStage.UP_TO_DATE -> {
+                    manualUpdateToastPending = false
                     val label = AppUpdatePolicy.formatVersionLabel(
                         BuildConfig.VERSION_NAME,
                         BuildConfig.VERSION_CODE
                     )
-                    Toast.makeText(
-                        context,
-                        "App is up to date ($label)",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(context, "App is up to date ($label)", Toast.LENGTH_SHORT).show()
                 }
-            }.onFailure {
-                if (manual) {
-                    Toast.makeText(
-                        context,
-                        "Could not check for updates right now. Please try again.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                AutoUpdateStage.ERROR -> {
+                    manualUpdateToastPending = false
+                    val msg = AppUpdatePolicy.sanitizeUserFacingError(
+                        updateUiState.errorMessage ?: "Could not check for updates right now."
+                    )
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                 }
+                AutoUpdateStage.DOWNLOADING,
+                AutoUpdateStage.READY_TO_INSTALL,
+                AutoUpdateStage.PERMISSION_REQUIRED -> {
+                    manualUpdateToastPending = false
+                }
+                else -> Unit
             }
         }
     }
 
+    LaunchedEffect(pendingUpdateNotificationAction) {
+        val action = pendingUpdateNotificationAction ?: return@LaunchedEffect
+        onConsumeUpdateNotificationAction()
+        updateCoordinator.onNotificationAction(action, context) { msg ->
+            Toast.makeText(context, AppUpdatePolicy.sanitizeUserFacingError(msg), Toast.LENGTH_LONG).show()
+        }
+    }
+
     LaunchedEffect(updateRepository) {
+        updateCoordinator.startAutomaticMonitoring(updateRepository)
         val repo = updateRepository ?: return@LaunchedEffect
         delay(1_200L)
         repo.observeLatestUpdate().collect { info ->
-            if (info != null && AppUpdatePolicy.isUpdateAvailable(BuildConfig.VERSION_CODE, info)) {
-                availableUpdate = info
-                val isForced = AppUpdatePolicy.isForceUpdateRequired(BuildConfig.VERSION_CODE, info)
-                if (isForced || dismissedUpdateCode != info.latestVersionCode) {
-                    showUpdateDialog = true
-                }
-            }
+            updateCoordinator.onExternalFirestoreUpdateSignal(info)
         }
     }
 
@@ -625,9 +716,31 @@ private fun IpTvRootApp(
         }
     }
 
-    LaunchedEffect(currentUser?.uid) {
-        if (currentUser != null) {
-            preferences.setGuestMode(false)
+    var sessionExpiredNotice by remember { mutableStateOf<String?>(null) }
+    var sessionCheckNonce by remember { mutableIntStateOf(0) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) {
+                sessionCheckNonce += 1
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(currentUser?.uid, sessionCheckNonce) {
+        val user = currentUser ?: return@LaunchedEffect
+        preferences.setGuestMode(false)
+        val (savedUid, savedSignedInAtMs) = preferences.authSessionFlow.first()
+        val now = System.currentTimeMillis()
+        if (savedUid != user.uid || savedSignedInAtMs <= 0L) {
+            preferences.recordAuthSessionSignIn(user.uid, now)
+            sessionExpiredNotice = null
+        } else if (com.example.data.repository.SessionAndQuotaPolicy.isSessionExpired(savedSignedInAtMs, now)) {
+            preferences.clearAuthSession()
+            sessionExpiredNotice = com.example.data.repository.SessionAndQuotaPolicy.sessionExpiredUserMessage()
+            runCatching { auth.signOut() }
         }
     }
 
@@ -642,7 +755,7 @@ private fun IpTvRootApp(
         }
     }
 
-    IpTvChannelTheme(darkTheme = darkMode) {
+    IpTvChannelTheme(darkTheme = darkMode, userSettings = userSettings) {
         val user = currentUser
         if (user != null) {
             key(user.uid) {
@@ -690,7 +803,8 @@ private fun IpTvRootApp(
                     viewModel = iptvViewModel,
                     widthSizeClass = widthSizeClass,
                     liveSyncVersion = latestLiveSyncVersion,
-                    onCheckForUpdates = { triggerUpdateCheck(manual = true) }
+                    updateUiState = updateUiState,
+                    onCheckForUpdates = ::triggerUpdateButtonAction
                 )
             }
         } else if (guestMode) {
@@ -724,96 +838,79 @@ private fun IpTvRootApp(
                 viewModel = guestViewModel,
                 widthSizeClass = widthSizeClass,
                 onRequestSignIn = { coroutineScope.launch { preferences.setGuestMode(false) } },
-                onCheckForUpdates = { triggerUpdateCheck(manual = true) }
+                updateUiState = updateUiState,
+                onCheckForUpdates = ::triggerUpdateButtonAction
             )
         } else {
             AuthScreen(
-                onAuthSuccess = { coroutineScope.launch { preferences.setGuestMode(false) } },
-                onContinueAsGuest = { coroutineScope.launch { preferences.setGuestMode(true) } }
+                onAuthSuccess = {
+                    sessionExpiredNotice = null
+                    coroutineScope.launch { preferences.setGuestMode(false) }
+                },
+                onContinueAsGuest = { coroutineScope.launch { preferences.setGuestMode(true) } },
+                externalInfoMessage = sessionExpiredNotice
             )
         }
 
-        val pendingUpdate = availableUpdate
-        var isDownloadingUpdate by remember(pendingUpdate?.latestVersionCode) { mutableStateOf(false) }
-        var downloadProgressVal by remember(pendingUpdate?.latestVersionCode) { mutableFloatStateOf(0f) }
-        var downloadBytesText by remember(pendingUpdate?.latestVersionCode) { mutableStateOf("") }
-        var downloadStatusText by remember(pendingUpdate?.latestVersionCode) { mutableStateOf("Connecting securely...") }
-        var downloadErrorText by remember(pendingUpdate?.latestVersionCode) { mutableStateOf<String?>(null) }
-        var downloadJob by remember(pendingUpdate?.latestVersionCode) { mutableStateOf<Job?>(null) }
-
-        if (showUpdateDialog && pendingUpdate != null) {
+        val pendingUpdate = updateUiState.availableUpdate
+        if (updateUiState.shouldShowDialog && pendingUpdate != null) {
+            val isDownloading = updateUiState.stage == AutoUpdateStage.DOWNLOADING ||
+                updateUiState.stage == AutoUpdateStage.VERIFYING
+            val isReadyToInstall = updateUiState.stage == AutoUpdateStage.READY_TO_INSTALL ||
+                updateUiState.stage == AutoUpdateStage.PERMISSION_REQUIRED
+            val bytesText = when {
+                updateUiState.totalBytes > 0L ->
+                    "${updateUiState.downloadedBytes / 1024} KB / ${updateUiState.totalBytes / 1024} KB"
+                updateUiState.downloadedBytes > 0L ->
+                    "${updateUiState.downloadedBytes / 1024} KB downloaded"
+                else -> ""
+            }
             AppUpdateDialog(
                 info = pendingUpdate,
                 currentVersionName = BuildConfig.VERSION_NAME,
                 currentVersionCode = BuildConfig.VERSION_CODE,
-                isDownloading = isDownloadingUpdate,
-                downloadProgress = downloadProgressVal,
-                downloadBytesText = downloadBytesText,
-                downloadStatusText = downloadStatusText,
-                downloadError = downloadErrorText,
-                onCancelDownload = {
-                    downloadJob?.cancel()
-                    downloadJob = null
-                    isDownloadingUpdate = false
-                    downloadStatusText = "Cancelled"
-                    downloadErrorText = "Download cancelled."
+                isChecking = updateUiState.stage == AutoUpdateStage.CHECKING,
+                isDownloading = isDownloading,
+                isReadyToInstall = isReadyToInstall,
+                downloadProgress = updateUiState.progress,
+                downloadBytesText = bytesText,
+                downloadStatusText = AppUpdatePolicy.sanitizeUserFacingStatus(updateUiState.statusText)
+                    .ifBlank { "Preparing update..." },
+                downloadError = updateUiState.errorMessage?.let {
+                    AppUpdatePolicy.sanitizeUserFacingError(it)
                 },
-                onOpenInstallSettings = {
-                    AppUpdateInstaller.openUnknownSourcesSettings(context)
-                },
+                updateHistory = updateUiState.updateHistory,
+                onCancelDownload = { updateCoordinator.cancelActiveDownload() },
+                onOpenInstallSettings = { AppUpdateInstaller.openUnknownSourcesSettings(context) },
+                onOpenInBrowser = null,
                 onUpdateNow = {
-                    downloadErrorText = null
-                    isDownloadingUpdate = true
-                    downloadProgressVal = 0f
-                    downloadStatusText = "Connecting securely..."
-                    downloadBytesText = "Preparing HTTPS download..."
-                    downloadJob = coroutineScope.launch {
-                        AppUpdateInstaller.downloadAndInstallApk(
-                            context = context,
-                            info = pendingUpdate,
-                            onStatus = { status ->
-                                downloadStatusText = status
-                            },
-                            onProgress = { prog, downloaded, total ->
-                                downloadProgressVal = prog
-                                downloadBytesText = if (total > 0L) {
-                                    "${downloaded / 1024} KB / ${total / 1024} KB"
-                                } else {
-                                    "${downloaded / 1024} KB downloaded"
-                                }
-                            },
-                            onError = { err ->
-                                isDownloadingUpdate = false
-                                downloadErrorText = err
-                                if (AppUpdatePolicy.isSecurityVerificationError(err)) {
-                                    Toast.makeText(
-                                        context,
-                                        "Update blocked for security: $err",
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                } else {
-                                    Toast.makeText(
-                                        context,
-                                        err,
-                                        Toast.LENGTH_LONG
-                                    ).show()
-                                }
-                            },
-                            onSuccess = {
-                                isDownloadingUpdate = false
-                                showUpdateDialog = false
-                            }
-                        )
+                    updateCoordinator.onUserInstallOrUpdateAction(context) { msg ->
+                        Toast.makeText(context, AppUpdatePolicy.sanitizeUserFacingError(msg), Toast.LENGTH_LONG).show()
                     }
                 },
-                onDismiss = {
-                    val isForced = AppUpdatePolicy.isForceUpdateRequired(BuildConfig.VERSION_CODE, pendingUpdate)
-                    if (!isForced && !isDownloadingUpdate) {
-                        dismissedUpdateCode = pendingUpdate.latestVersionCode
-                        showUpdateDialog = false
-                    }
+                onDismiss = { updateCoordinator.dismissDialog() }
+            )
+        }
+
+        val isInPip by PlaybackRuntimeState.isInPipMode.collectAsStateWithLifecycle()
+        if (isAppLocked && appLockSettings.isEffectivelyActive && !isInPip) {
+            AppLockScreen(
+                settings = appLockSettings,
+                onUnlocked = {
+                    AppLockProcessState.evaluatedThisProcess = true
+                    AppLockProcessState.isLocked = false
+                    isAppLocked = false
+                    wentToBackground = false
+                },
+                onBiometricPromptStateChanged = { isOpen ->
+                    biometricPromptOpen = isOpen
                 }
             )
         }
     }
+}
+
+private object AppLockProcessState {
+    var evaluatedThisProcess: Boolean = false
+    var isLocked: Boolean = false
 }

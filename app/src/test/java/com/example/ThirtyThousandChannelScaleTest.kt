@@ -213,4 +213,93 @@ class ThirtyThousandChannelScaleTest {
                 db.close()
             }
         }
+
+    @Test
+    fun `verified real database counts idempotent sync large excludeIds paging and bilingual country search work across 30000 plus rows`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = ChannelCatalogDatabase.createInMemory(context)
+            try {
+                val repo = LocalChannelCatalogRepository(db.channelDao())
+                val firstReport = repo.ensureBundledCatalogSeeded(context)
+                val secondReport = repo.upsertChannelsLosslessly(
+                    incoming = BundledCatalogAssetLoader.loadFullCombinedCatalog(context),
+                    skipDuplicates = true,
+                    preserveExistingRecords = true
+                )
+                assertEquals("Repeated sync must add 0 duplicates", 0, secondReport.imported)
+                assertEquals("Repeated sync must update 0 existing rows", 0, secondReport.updated)
+                assertTrue("Repeated sync must preserve all existing rows", secondReport.skippedExisting >= 30_000)
+
+                val stats = repo.readCurrentStatsDirectly()
+                val adminCounts = repo.readAdminStatusCounts()
+                val audit = repo.runIntegrityAudit(context)
+                val liveAssetCount = BundledCatalogAssetLoader.loadGlobalCatalog(context, maxTotal = Int.MAX_VALUE).size
+                val dirAssetCount = BundledCatalogAssetLoader.loadDirectoryExpansion(context).size
+                val starterCount = CatalogSeeder.starterAllDirectoryChannels.size
+                val totalUniqueCombined = BundledCatalogAssetLoader.loadFullCombinedCatalog(context).size
+
+                println(
+                    "VERIFIED_AUDIT_STATS|total=${stats.totalChannels}|playable=${stats.availablePlayableChannels}" +
+                        "|verifiedWorking=${stats.verifiedWorkingChannels}|youtubeLive=${stats.youtubeLiveChannels}" +
+                        "|pending=${stats.pendingVerificationChannels}|metadataOnly=${stats.metadataOnlyChannels}" +
+                        "|brokenUnavailable=${stats.brokenUnavailableChannels}|statusBroken=${adminCounts["broken"] ?: 0}" +
+                        "|authRequired=${stats.authRequiredChannels}|vodOffline=${stats.vodOfflineChannels}" +
+                        "|invalidUrl=${stats.invalidUrlChannels}|geoRestricted=${stats.geoRestrictedChannels}" +
+                        "|countriesActive=${stats.countriesWithChannelsCount}|categoriesActive=${stats.categoriesWithChannelsCount}" +
+                        "|liveAsset=$liveAssetCount|dirAsset=$dirAssetCount|starter=$starterCount|combined=$totalUniqueCombined" +
+                        "|dupId=${audit.duplicateIdentityGroups}|dupUrl=${audit.duplicateStreamUrls}|bdTotal=${stats.bdTotalCount}"
+                )
+
+                // Test large excludeIds (> 250) SQL pagination loop
+                val excludeOver250 = repo.searchPaged(ChannelExplorerFilter(), offset = 0, pageSize = 250).items
+                    .plus(repo.searchPaged(ChannelExplorerFilter(), offset = 250, pageSize = 50).items)
+                    .map { it.id }
+                    .toSet()
+                assertTrue(excludeOver250.size >= 300)
+                val pageBeyondExclude = repo.searchPaged(
+                    filter = ChannelExplorerFilter(),
+                    offset = 0,
+                    pageSize = 60,
+                    excludeIds = excludeOver250
+                )
+                assertEquals("Pagination must return full 60 items even with 300 excludeIds", 60, pageBeyondExclude.items.size)
+                assertTrue("No excluded ID may reappear", pageBeyondExclude.items.none { it.id in excludeOver250 })
+
+                // Test Admin searchPaged & Bengali country query matching across 30K+
+                val brokenPage = repo.searchAdminPaged(query = "", statusFilterKey = "broken", offset = 0, pageSize = 80)
+                assertEquals(adminCounts["broken"] ?: 0, brokenPage.totalMatchingLocal ?: 0)
+
+                val japanBnPage = repo.searchAdminPaged(query = "জাপান", statusFilterKey = "All", offset = 0, pageSize = 80)
+                assertTrue("Bengali query 'জাপান' must return JP channels", (japanBnPage.totalMatchingLocal ?: 0) > 0)
+                assertTrue("Matched channels for 'জাপান' must include JP", japanBnPage.items.any { it.countryCode == "JP" })
+
+                val usBnExplorer = repo.searchPaged(ChannelExplorerFilter(nameQuery = "যুক্তরাষ্ট্র"), offset = 0, pageSize = 50)
+                assertTrue("Bengali query 'যুক্তরাষ্ট্র' in Explorer must match US channels", (usBnExplorer.totalMatchingLocal ?: 0) > 500)
+
+                // Verify all 232 countries have non-blank Bengali names & bilingual display
+                val allCountries = com.example.data.seed.WorldCountriesCatalog.allCountries
+                assertEquals(232, allCountries.size)
+                assertTrue("All 232 countries must have Bengali names", allCountries.all { it.effectiveBengaliName().isNotBlank() })
+                assertTrue(
+                    "Bilingual display format must include both EN and বাংলা",
+                    allCountries.first { it.code == "JP" }.bilingualDisplayName().contains("জাপান")
+                )
+                assertTrue("Starter channels vs first seed check", firstReport.imported == stats.totalChannels.toInt())
+            } finally {
+                db.close()
+            }
+        }
+
+    @Test
+    fun `quota guard trips cleanly on resource exhausted and reports daily quota pause`(): Unit {
+        com.example.data.repository.FirestoreQuotaGuard.allowManualRetry()
+        assertFalse(com.example.data.repository.FirestoreQuotaGuard.isPaused())
+        assertTrue(com.example.data.repository.FirestoreQuotaGuard.isQuotaExceededError(IllegalStateException("RESOURCE_EXHAUSTED: Quota exceeded.")))
+        val status = com.example.data.repository.FirestoreQuotaGuard.tripQuotaPause("RESOURCE_EXHAUSTED: Quota exceeded.", "batch_import")
+        assertTrue(status.isPaused)
+        assertTrue(com.example.data.repository.FirestoreQuotaGuard.isPaused())
+        com.example.data.repository.FirestoreQuotaGuard.allowManualRetry()
+    }
 }
+

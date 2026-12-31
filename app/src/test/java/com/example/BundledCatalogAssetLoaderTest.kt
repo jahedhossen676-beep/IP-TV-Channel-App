@@ -2,7 +2,6 @@ package com.example
 
 import com.example.data.seed.BundledCatalogAssetLoader
 import com.example.data.seed.CatalogSeeder
-import com.example.ui.screens.media.MediaHubFilter
 import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -39,9 +38,30 @@ class BundledCatalogAssetLoaderTest {
             loaded.all { !it.streamVerified && it.healthStatus == "unknown" }
         )
 
-        val movieMatches = loaded.count { MediaHubFilter.matchesMovieChannel(it) }
-        val strictSeriesMatches = loaded.count { MediaHubFilter.matchesSeriesChannel(it, includeEntertainment = false) }
-        val cartoonMatches = loaded.count { MediaHubFilter.matchesCartoonChannel(it) }
+        val movieMatches = loaded.count { ch ->
+            val cat = ch.category.lowercase()
+            val name = ch.name.lowercase()
+            cat.contains("movie") || cat.contains("cinema") || cat.contains("film") ||
+                name.contains("movie") || name.contains("cinema") || name.contains("film") ||
+                name.contains("bollywood") || name.contains("hollywood") || name.contains("flix")
+        }
+        val strictSeriesMatches = loaded.count { ch ->
+            val cat = ch.category.lowercase()
+            val name = ch.name.lowercase()
+            cat.contains("drama") || cat.contains("series") || cat.contains("soap") ||
+                cat.contains("telenovela") || name.contains("drama") || name.contains("series") ||
+                name.contains("novel") || name.contains("theater") || name.contains("theatre") ||
+                name.contains("tv show")
+        }
+        val cartoonMatches = loaded.count { ch ->
+            val cat = ch.category.lowercase()
+            val name = ch.name.lowercase()
+            cat.contains("cartoon") || cat.contains("kids") || cat.contains("animation") ||
+                cat.contains("anime") || name.contains("cartoon") || name.contains("kids") ||
+                name.contains("anime") || name.contains("toons") || name.contains("toon") ||
+                name.contains("junior") || name.contains("disney") || name.contains("nick") ||
+                name.contains("pogo") || name.contains("duronto")
+        }
         val sportsMatches = loaded.count { it.category == "Sports TV" }
 
         assertTrue("Expected >= 600 Movie matches, got $movieMatches", movieMatches >= 600)

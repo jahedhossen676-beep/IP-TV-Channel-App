@@ -33,6 +33,7 @@ import com.example.data.network.SyncProgress
 import com.example.data.repository.FirestoreQuotaGuard
 import com.example.data.repository.FirestoreQuotaStatus
 import com.example.data.repository.IptvRepository
+import com.example.data.repository.ManualRetryOutcome
 import com.example.data.seed.BundledCatalogAssetLoader
 import com.example.data.seed.CatalogSeeder
 import com.example.data.seed.WorldCountriesCatalog
@@ -77,6 +78,16 @@ data class AdminStats(
     val totalActivityEvents: Int = 0
 )
 
+data class AdminPagedChannelsState(
+    val items: List<Channel> = emptyList(),
+    val totalMatching: Int = 0,
+    val hasMore: Boolean = false,
+    val nextOffset: Int = 0,
+    val isLoading: Boolean = false,
+    val query: String = "",
+    val statusFilterKey: String = "All"
+)
+
 class AdminViewModel(
     private val repository: IptvRepository,
     @Suppress("unused") private val adminUserId: String,
@@ -84,7 +95,8 @@ class AdminViewModel(
     private val discoveryService: OfficialSourceDiscoveryService = OfficialSourceDiscoveryService(),
     customPlaybackVerifier: RealPlaybackVerifier? = null,
     private val bundledCatalogLoader: (suspend () -> List<Channel>)? = null,
-    private val localCatalogRepository: LocalChannelCatalogRepository? = null
+    private val localCatalogRepository: LocalChannelCatalogRepository? = null,
+    private val localSeedRunner: (suspend () -> BulkImportReport)? = null
 ) : ViewModel() {
 
     val quotaStatus: StateFlow<FirestoreQuotaStatus> = FirestoreQuotaGuard.status
@@ -95,6 +107,13 @@ class AdminViewModel(
         (localCatalogRepository?.backupsFlow ?: MutableStateFlow(emptyList()))
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptyList())
     private val _bundledChannels = MutableStateFlow<List<Channel>>(emptyList())
+
+    private val _adminPagedChannels = MutableStateFlow(AdminPagedChannelsState())
+    val adminPagedChannels: StateFlow<AdminPagedChannelsState> = _adminPagedChannels.asStateFlow()
+
+    private val _adminStatusCounts = MutableStateFlow<Map<String, Int>>(emptyMap())
+    val adminStatusCounts: StateFlow<Map<String, Int>> = _adminStatusCounts.asStateFlow()
+    private var adminChannelsSearchJob: Job? = null
 
     var realPlaybackVerifier: RealPlaybackVerifier? = customPlaybackVerifier
         private set
@@ -208,6 +227,11 @@ class AdminViewModel(
         val localRepo = localCatalogRepository
         if (localRepo != null) {
             viewModelScope.launch {
+                val existingCount = runCatching { localRepo.countAll() }.getOrDefault(0L)
+                if (existingCount < 30_000L && localSeedRunner != null) {
+                    runCatching { localSeedRunner.invoke() }
+                        .onFailure { Log.w("AdminViewModel", "Bundled Room seed warning", it) }
+                }
                 val slice = runCatching { localRepo.getPrioritySlice(1500) }.getOrDefault(emptyList())
                 if (slice.isNotEmpty()) {
                     _bundledChannels.value = slice
@@ -215,45 +239,133 @@ class AdminViewModel(
                     runCatching { bundledCatalogLoader.invoke() }
                         .onSuccess { list -> if (list.isNotEmpty()) _bundledChannels.value = list }
                 }
+                refreshAdminRoomViews()
+                refreshServerMetrics()
             }
-        } else if (bundledCatalogLoader != null) {
             viewModelScope.launch {
-                runCatching { bundledCatalogLoader.invoke() }
-                    .onSuccess { list ->
-                        if (list.isNotEmpty()) {
-                            _bundledChannels.value = list
-                        }
+                var lastObservedTotal = -1L
+                localRepo.statsFlow.collect { s ->
+                    if (s.totalChannels > 0L && s.totalChannels != lastObservedTotal) {
+                        lastObservedTotal = s.totalChannels
+                        refreshAdminRoomViews()
                     }
+                }
             }
+        } else {
+            if (bundledCatalogLoader != null) {
+                viewModelScope.launch {
+                    runCatching { bundledCatalogLoader.invoke() }
+                        .onSuccess { list ->
+                            if (list.isNotEmpty()) {
+                                _bundledChannels.value = list
+                            }
+                        }
+                }
+            }
+            refreshServerMetrics()
         }
-        refreshServerMetrics()
     }
 
-    val countries: StateFlow<List<Country>> = repository.observeAllCountriesAdmin()
-        .catch { e -> handleStreamError("countries", e); emit(emptyList()) }
-        .combine(MutableStateFlow(WorldCountriesCatalog.allCountries)) { cloud, bundled ->
-            if (cloud.isEmpty()) {
-                bundled
+    fun searchAdminChannels(query: String, statusFilterKey: String) {
+        val localRepo = localCatalogRepository ?: return
+        adminChannelsSearchJob?.cancel()
+        adminChannelsSearchJob = viewModelScope.launch {
+            _adminPagedChannels.value = _adminPagedChannels.value.copy(
+                isLoading = true,
+                query = query,
+                statusFilterKey = statusFilterKey
+            )
+            val page = runCatching {
+                localRepo.searchAdminPaged(
+                    query = query,
+                    statusFilterKey = statusFilterKey,
+                    offset = 0,
+                    pageSize = 80
+                )
+            }.getOrNull()
+            if (page != null) {
+                _adminPagedChannels.value = AdminPagedChannelsState(
+                    items = page.items,
+                    totalMatching = page.totalMatchingLocal ?: page.items.size,
+                    hasMore = page.hasMore,
+                    nextOffset = page.localOffsetCursor,
+                    isLoading = false,
+                    query = query,
+                    statusFilterKey = statusFilterKey
+                )
             } else {
-                val existingCodes = cloud.map { it.code.uppercase() }.toSet()
-                (cloud + bundled.filter { it.code.uppercase() !in existingCodes })
-                    .sortedBy { it.displayOrder }
+                _adminPagedChannels.value = _adminPagedChannels.value.copy(isLoading = false)
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), WorldCountriesCatalog.allCountries)
+    }
 
-    val categories: StateFlow<List<Category>> = repository.observeAllCategoriesAdmin()
-        .catch { e -> handleStreamError("categories", e); emit(emptyList()) }
-        .combine(MutableStateFlow(CatalogSeeder.defaultCategories)) { cloud, bundled ->
-            if (cloud.isEmpty()) {
-                bundled
+    fun loadMoreAdminChannels() {
+        val localRepo = localCatalogRepository ?: return
+        val cur = _adminPagedChannels.value
+        if (cur.isLoading || !cur.hasMore) return
+        viewModelScope.launch {
+            _adminPagedChannels.value = cur.copy(isLoading = true)
+            val page = runCatching {
+                localRepo.searchAdminPaged(
+                    query = cur.query,
+                    statusFilterKey = cur.statusFilterKey,
+                    offset = cur.nextOffset,
+                    pageSize = 80
+                )
+            }.getOrNull()
+            if (page != null) {
+                val existingIds = cur.items.map { it.id }.toSet()
+                val merged = cur.items + page.items.filter { it.id !in existingIds }
+                _adminPagedChannels.value = cur.copy(
+                    items = merged,
+                    totalMatching = page.totalMatchingLocal ?: merged.size,
+                    hasMore = page.hasMore,
+                    nextOffset = page.localOffsetCursor,
+                    isLoading = false
+                )
             } else {
-                val existingIds = cloud.map { it.id.lowercase() }.toSet()
-                (cloud + bundled.filter { it.id.lowercase() !in existingIds })
-                    .sortedBy { it.displayOrder }
+                _adminPagedChannels.value = cur.copy(isLoading = false)
             }
         }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), CatalogSeeder.defaultCategories)
+    }
+
+    private suspend fun refreshAdminRoomViews() {
+        val localRepo = localCatalogRepository ?: return
+        val slice = runCatching { localRepo.getPrioritySlice(1500) }.getOrDefault(emptyList())
+        if (slice.isNotEmpty()) {
+            _bundledChannels.value = slice
+        }
+        val counts = runCatching { localRepo.readAdminStatusCounts() }.getOrNull()
+        if (counts != null && counts.isNotEmpty()) {
+            _adminStatusCounts.value = counts
+        }
+        val cur = _adminPagedChannels.value
+        val page = runCatching {
+            localRepo.searchAdminPaged(
+                query = cur.query,
+                statusFilterKey = cur.statusFilterKey,
+                offset = 0,
+                pageSize = maxOf(80, cur.items.size.coerceAtMost(240))
+            )
+        }.getOrNull()
+        if (page != null) {
+            _adminPagedChannels.value = AdminPagedChannelsState(
+                items = page.items,
+                totalMatching = page.totalMatchingLocal ?: page.items.size,
+                hasMore = page.hasMore,
+                nextOffset = page.localOffsetCursor,
+                isLoading = false,
+                query = cur.query,
+                statusFilterKey = cur.statusFilterKey
+            )
+        }
+    }
+
+    private val _countries = MutableStateFlow(WorldCountriesCatalog.allCountries)
+    val countries: StateFlow<List<Country>> = _countries.asStateFlow()
+
+    private val _categories = MutableStateFlow(CatalogSeeder.defaultCategories)
+    val categories: StateFlow<List<Category>> = _categories.asStateFlow()
 
     val users: StateFlow<List<UserProfile>> = repository.observeAllUsersAdmin()
         .catch { e -> handleStreamError("users", e); emit(emptyList()) }
@@ -309,61 +421,145 @@ class AdminViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), AdminStats())
 
     val stats: StateFlow<AdminStats> = combine(baseStats, localCatalogStats) { base, local ->
-        if (!local.isSeeded || local.totalChannels <= base.totalChannels.toLong()) {
+        if (!local.isSeeded) {
             base
         } else {
             base.copy(
-                totalChannels = local.totalChannels.toInt(),
+                totalChannels = maxOf(local.totalChannels.toInt(), base.totalChannels),
                 activeChannels = local.availablePlayableChannels.toInt(),
                 pendingChannels = local.pendingVerificationChannels.toInt(),
                 brokenChannels = local.brokenUnavailableChannels.toInt(),
                 authRequiredChannels = local.authRequiredChannels.toInt(),
+                invalidUrlChannels = local.invalidUrlChannels.toInt(),
                 disabledChannels = local.disabledChannels.toInt(),
                 freeChannels = local.availablePlayableChannels.toInt(),
                 paidChannels = local.authRequiredChannels.toInt(),
                 directoryOnlyChannels = local.metadataOnlyChannels.toInt(),
-                offlineChannels = local.totalUnavailableAndOffline.toInt()
+                offlineChannels = local.totalUnavailableAndOffline.toInt(),
+                totalCountries = maxOf(local.countriesWithChannelsCount, base.totalCountries),
+                totalCategories = maxOf(local.categoriesWithChannelsCount, base.totalCategories)
             )
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), AdminStats())
 
     fun saveChannel(channel: Channel, isEdit: Boolean) {
-        runAction("Channel saved successfully") {
-            repository.saveChannel(channel, isEdit)
+        viewModelScope.launch {
+            _isBusy.value = true
+            localCatalogRepository?.let { localRepo ->
+                val targetId = if (isEdit && channel.id.isNotBlank()) channel.id else "ch_${System.currentTimeMillis()}"
+                val withId = if (channel.id == targetId) channel else channel.copy(id = targetId)
+                runCatching { localRepo.saveChannel(withId) }
+                refreshAdminRoomViews()
+            }
+            if (FirestoreQuotaGuard.isPaused()) {
+                refreshServerMetrics()
+                _feedback.value = "Channel saved to Room DB (cloud paused: daily quota reached)."
+                _isBusy.value = false
+                return@launch
+            }
+            val result = repository.saveChannel(channel, isEdit)
+            _isBusy.value = false
+            _feedback.value = if (result.isSuccess) {
+                refreshServerMetrics()
+                "Channel saved successfully"
+            } else if (localCatalogRepository != null) {
+                refreshServerMetrics()
+                "Channel saved to Room DB; cloud sync deferred."
+            } else {
+                result.exceptionOrNull()?.localizedMessage ?: "Operation failed"
+            }
         }
     }
 
     fun toggleChannelStatus(channel: Channel, active: Boolean) {
-        runAction(if (active) "Channel activated" else "Channel disabled") {
-            repository.toggleChannelStatus(channel, active)
+        viewModelScope.launch {
+            _isBusy.value = true
+            localCatalogRepository?.let { localRepo ->
+                val nextStatus = if (active) ChannelStatus.ACTIVE.value else ChannelStatus.DISABLED.value
+                runCatching { localRepo.saveChannel(channel.copy(status = nextStatus)) }
+                refreshAdminRoomViews()
+            }
+            if (FirestoreQuotaGuard.isPaused()) {
+                refreshServerMetrics()
+                _feedback.value = if (active) "Channel activated in Room DB (cloud paused)." else "Channel disabled in Room DB (cloud paused)."
+                _isBusy.value = false
+                return@launch
+            }
+            val result = repository.toggleChannelStatus(channel, active)
+            _isBusy.value = false
+            _feedback.value = if (result.isSuccess) {
+                refreshServerMetrics()
+                if (active) "Channel activated" else "Channel disabled"
+            } else if (localCatalogRepository != null) {
+                refreshServerMetrics()
+                if (active) "Channel activated locally; cloud deferred." else "Channel disabled locally; cloud deferred."
+            } else {
+                result.exceptionOrNull()?.localizedMessage ?: "Operation failed"
+            }
         }
     }
 
     fun deleteChannel(channelId: String) {
-        runAction("Channel deleted") {
-            repository.deleteChannel(channelId)
+        viewModelScope.launch {
+            _isBusy.value = true
+            localCatalogRepository?.let { localRepo ->
+                runCatching { localRepo.deleteByIds(listOf(channelId)) }
+                refreshAdminRoomViews()
+            }
+            if (FirestoreQuotaGuard.isPaused()) {
+                refreshServerMetrics()
+                _feedback.value = "Channel deleted from Room DB (cloud paused)."
+                _isBusy.value = false
+                return@launch
+            }
+            val result = repository.deleteChannel(channelId)
+            _isBusy.value = false
+            _feedback.value = if (result.isSuccess) {
+                refreshServerMetrics()
+                "Channel deleted"
+            } else if (localCatalogRepository != null) {
+                refreshServerMetrics()
+                "Channel deleted from Room DB; cloud cleanup deferred."
+            } else {
+                result.exceptionOrNull()?.localizedMessage ?: "Operation failed"
+            }
         }
     }
 
     fun saveCategory(category: Category, isEdit: Boolean) {
+        val nextId = if (isEdit && category.id.isNotBlank()) category.id
+        else category.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "cat_${System.currentTimeMillis()}" }
+        val updated = category.copy(id = nextId)
+        _categories.value = (_categories.value.filterNot { it.id.equals(nextId, ignoreCase = true) } + updated)
+            .sortedBy { it.displayOrder }
         runAction("Category saved") {
-            repository.saveCategory(category, isEdit)
+            repository.saveCategory(updated, isEdit)
         }
     }
 
     fun deleteCategory(categoryId: String) {
+        _categories.value = _categories.value.filterNot { it.id.equals(categoryId, ignoreCase = true) }
         runAction("Category deleted") {
             repository.deleteCategory(categoryId)
         }
     }
 
     fun saveCountry(country: Country, isEdit: Boolean) {
+        val cleanCode = country.code.trim().uppercase()
+        val nextId = if (isEdit && country.id.isNotBlank()) country.id else cleanCode
+        val updated = country.copy(id = nextId, code = cleanCode)
+        _countries.value = (_countries.value.filterNot {
+            it.id.equals(nextId, ignoreCase = true) || it.code.equals(cleanCode, ignoreCase = true)
+        } + updated).sortedBy { it.displayOrder }
         runAction("Country saved") {
-            repository.saveCountry(country, isEdit)
+            repository.saveCountry(updated, isEdit)
         }
     }
 
     fun deleteCountry(countryId: String) {
+        _countries.value = _countries.value.filterNot {
+            it.id.equals(countryId, ignoreCase = true) || it.code.equals(countryId, ignoreCase = true)
+        }
         runAction("Country deleted") {
             repository.deleteCountry(countryId)
         }
@@ -478,10 +674,41 @@ class AdminViewModel(
     }
 
     fun retryCloudSyncAfterQuota() {
-        FirestoreQuotaGuard.allowManualRetry()
-        IptvRepository.invalidateMetricsCache()
-        _feedback.value = "Re-checking Firestore availability…"
-        refreshServerMetrics(forceRefresh = true)
+        if (_isBusy.value) return
+        viewModelScope.launch {
+            _isBusy.value = true
+            try {
+                when (
+                    val outcome = FirestoreQuotaGuard.trySafeManualRetry {
+                        repository.probeSingleChannelReachability()
+                    }
+                ) {
+                    is ManualRetryOutcome.AlreadyOnline -> {
+                        _feedback.value = "ক্লাউড সিঙ্ক ইতিমধ্যেই অনলাইন আছে।"
+                        refreshServerMetrics(forceRefresh = false)
+                    }
+                    is ManualRetryOutcome.CooldownActive -> {
+                        val bdTime = outcome.status.nextRetryFormattedDhaka()
+                        val waitMins = ((outcome.remainingSeconds + 59L) / 60L).coerceAtLeast(1L)
+                        _feedback.value = "কোটা সুরক্ষার জন্য অতিরিক্ত রিকোয়েস্ট বন্ধ রাখা হয়েছে। " +
+                            "${waitMins} মিনিট পর আবার চেষ্টা করুন (পরবর্তী নিরাপদ সময়: $bdTime)।"
+                    }
+                    is ManualRetryOutcome.ProbeSucceeded -> {
+                        IptvRepository.invalidateMetricsCache()
+                        _feedback.value = "ফায়ারস্টোর আবার সচল হয়েছে! ক্লাউড সিঙ্ক চালু করা হচ্ছে।"
+                        refreshServerMetrics(forceRefresh = true)
+                    }
+                    is ManualRetryOutcome.ProbeBlockedQuota -> {
+                        _feedback.value = outcome.status.bengaliSummaryMessage()
+                    }
+                    is ManualRetryOutcome.ProbeFailed -> {
+                        _feedback.value = "ক্লাউড সংযোগ পাওয়া যায়নি (${outcome.message})। অফলাইন ডাটাবেস সচল আছে।"
+                    }
+                }
+            } finally {
+                _isBusy.value = false
+            }
+        }
     }
 
     fun clearImportReport() {
@@ -554,7 +781,7 @@ class AdminViewModel(
                 "Importing ${parsed.channels.size} ${parsed.detectedFormat} records...",
                 parsed.channels.size
             )
-            localCatalogRepository?.let { localRepo ->
+            val localReport = localCatalogRepository?.let { localRepo ->
                 runCatching { localRepo.createBackupSnapshot("Before bulk ${parsed.detectedFormat} import") }
                 runCatching {
                     localRepo.upsertChannelsLosslessly(
@@ -562,7 +789,25 @@ class AdminViewModel(
                         skipDuplicates = skipDuplicates,
                         preserveExistingRecords = true
                     )
-                }
+                }.getOrNull()
+            }
+            if (localReport != null) {
+                refreshAdminRoomViews()
+            }
+            if (FirestoreQuotaGuard.isPaused()) {
+                val merged = (localReport ?: BulkImportReport()).copy(
+                    totalParsed = parsed.totalRows,
+                    skippedDuplicates = (localReport?.skippedDuplicates ?: 0) + parsed.skippedDuplicatesInInput,
+                    invalidRows = (localReport?.invalidRows ?: 0) + parsed.invalidRows,
+                    sampleDuplicates = (parsed.sampleDuplicates + (localReport?.sampleDuplicates ?: emptyList())).distinct().take(10),
+                    summaryMessage = "${parsed.detectedFormat} saved to Room SQLite (${localReport?.imported ?: 0} added, ${localReport?.skippedExisting ?: 0} preserved, ${(localReport?.skippedDuplicates ?: 0) + parsed.skippedDuplicatesInInput} duplicates skipped). Cloud paused (daily quota reached)."
+                )
+                _lastImportReport.value = merged
+                _feedback.value = merged.summaryMessage
+                refreshServerMetrics()
+                _syncProgress.value = null
+                _isBusy.value = false
+                return@launch
             }
             val importResult = repository.batchImportChannels(
                 channels = parsed.channels,
@@ -590,7 +835,13 @@ class AdminViewModel(
                 )
                 refreshServerMetrics()
             }.onFailure { e ->
-                _feedback.value = e.localizedMessage ?: "Bulk import failed."
+                if (localReport != null) {
+                    _lastImportReport.value = localReport
+                    _feedback.value = "Room DB: ${localReport.summaryMessage} Cloud sync paused/deferred."
+                    refreshServerMetrics()
+                } else {
+                    _feedback.value = e.localizedMessage ?: "Bulk import failed."
+                }
             }
             _syncProgress.value = null
             _isBusy.value = false
@@ -642,6 +893,14 @@ class AdminViewModel(
             localCatalogRepository?.let { localRepo ->
                 runCatching { localRepo.createBackupSnapshot("Before removing ${ids.size} duplicates") }
                 runCatching { localRepo.deleteByIds(ids) }
+                refreshAdminRoomViews()
+            }
+            if (FirestoreQuotaGuard.isPaused()) {
+                _feedback.value = "Removed ${ids.size} duplicate(s) from Room DB; cloud sync paused (quota)."
+                _duplicateGroups.value = emptyList()
+                refreshServerMetrics()
+                _isBusy.value = false
+                return@launch
             }
             val res = repository.deleteChannelsByIds(ids)
             res.onSuccess { deleted ->
@@ -649,7 +908,13 @@ class AdminViewModel(
                 _duplicateGroups.value = emptyList()
                 refreshServerMetrics()
             }.onFailure { e ->
-                _feedback.value = e.localizedMessage ?: "Failed to remove duplicates."
+                if (localCatalogRepository != null) {
+                    _feedback.value = "Removed duplicate(s) from Room DB; cloud cleanup deferred (${e.localizedMessage ?: "offline"})."
+                    _duplicateGroups.value = emptyList()
+                    refreshServerMetrics()
+                } else {
+                    _feedback.value = e.localizedMessage ?: "Failed to remove duplicates."
+                }
             }
             _isBusy.value = false
         }
@@ -683,6 +948,21 @@ class AdminViewModel(
                             )
                         }.getOrNull()
                     }
+                    if (localReport != null) refreshAdminRoomViews()
+
+                    if (FirestoreQuotaGuard.isPaused()) {
+                        if (localReport != null) {
+                            _lastImportReport.value = localReport
+                            _feedback.value = "Synced $normalizedCode in Room SQLite (${localReport.summaryMessage}); cloud paused (daily quota)."
+                        } else {
+                            _feedback.value = FirestoreQuotaGuard.currentMessage()
+                        }
+                        refreshServerMetrics()
+                        _syncProgress.value = null
+                        _isBusy.value = false
+                        return@launch
+                    }
+
                     _syncProgress.value = SyncProgress("Saving ${discovered.size} channels...", discovered.size)
                     val importResult = repository.batchImportChannels(discovered, skipDuplicates = true) { saved, total ->
                         _syncProgress.value = SyncProgress("Saved $saved / $total channels to cloud...", saved)
@@ -715,17 +995,25 @@ class AdminViewModel(
         }
     }
 
-    fun syncGlobalAllCountries(maxPerCountry: Int = 250, maxTotalChannels: Int = 30_000) {
+    fun syncGlobalAllCountries(maxPerCountry: Int = 1000, maxTotalChannels: Int = 30_000) {
         viewModelScope.launch {
             _isBusy.value = true
+            localCatalogRepository?.let { localRepo ->
+                if (runCatching { localRepo.countAll() }.getOrDefault(0L) < 30_000L && localSeedRunner != null) {
+                    _syncProgress.value = SyncProgress("Seeding bundled 30,000+ offline catalog to Room SQLite...")
+                    runCatching { localSeedRunner.invoke() }
+                    refreshAdminRoomViews()
+                }
+            }
             _syncProgress.value = SyncProgress("Scanning full global TV directory (up to $maxTotalChannels)...")
             val fetchResult = syncService.fetchFromPublicDirectory(
                 countryCodeFilter = null,
                 includePendingDirectory = true,
-                maxPerCountry = maxPerCountry,
+                includeAllUnverified = maxTotalChannels >= 20_000,
+                maxPerCountry = if (maxTotalChannels >= 20_000) maxOf(maxPerCountry, 1000) else maxPerCountry,
                 maxTotalChannels = maxTotalChannels,
                 priorityCountries = GlobalChannelSyncService.PRIORITY_COUNTRIES,
-                maxPerPriorityCountry = maxOf(250, maxPerCountry)
+                maxPerPriorityCountry = maxOf(500, maxPerCountry)
             ) { progress ->
                 _syncProgress.value = progress
             }
@@ -745,6 +1033,20 @@ class AdminViewModel(
                             _syncProgress.value = SyncProgress("Room DB saved $saved / $total channels...", saved)
                         }
                     }.getOrNull()
+                }
+                if (localReport != null) refreshAdminRoomViews()
+
+                if (FirestoreQuotaGuard.isPaused()) {
+                    if (localReport != null) {
+                        _lastImportReport.value = localReport
+                        _feedback.value = "Room SQLite synced across $countriesCovered countries (${localReport.summaryMessage}); cloud sync paused cleanly (daily quota reached)."
+                    } else {
+                        _feedback.value = FirestoreQuotaGuard.currentMessage()
+                    }
+                    refreshServerMetrics()
+                    _syncProgress.value = null
+                    _isBusy.value = false
+                    return@launch
                 }
 
                 _syncProgress.value = SyncProgress("Syncing ${discovered.size} global channels to cloud...", discovered.size)
@@ -821,7 +1123,7 @@ class AdminViewModel(
             }
 
             val result = fetchResult.getOrThrow()
-            localCatalogRepository?.let { localRepo ->
+            val localReport = localCatalogRepository?.let { localRepo ->
                 runCatching { localRepo.createBackupSnapshot("Before Full Metadata Sync (${result.channels.size})") }
                 runCatching {
                     localRepo.upsertChannelsLosslessly(
@@ -829,10 +1131,38 @@ class AdminViewModel(
                         skipDuplicates = true,
                         preserveExistingRecords = true
                     )
-                }
+                }.getOrNull()
             }
+            if (localReport != null) refreshAdminRoomViews()
+
             pendingSyncQueue = result.channels
             pendingSyncOffset = 0
+            if (FirestoreQuotaGuard.isPaused()) {
+                _fullMetadataSyncState.value = FullMetadataSyncState(
+                    status = FullMetadataSyncStatus.PAUSED,
+                    totalDiscovered = result.channels.size,
+                    totalImported = localReport?.imported ?: 0,
+                    newChannelsAdded = localReport?.imported ?: 0,
+                    existingChannelsSkipped = localReport?.skippedExisting ?: 0,
+                    duplicateRecords = (localReport?.skippedDuplicates ?: 0) + result.duplicateSkipped,
+                    invalidRecords = result.invalidOrClosedSkipped,
+                    remainingRecords = result.channels.size,
+                    progressPercent = 0,
+                    countriesCovered = result.countriesCovered,
+                    bangladeshDiscovered = result.bangladeshCount,
+                    indiaDiscovered = result.indiaCount,
+                    metadataOnlyCount = result.metadataOnlyCount,
+                    pendingStreamCount = result.pendingStreamCount,
+                    hasPendingResume = result.channels.isNotEmpty(),
+                    statusMessage = "Saved offline to Room SQLite (${localReport?.summaryMessage ?: "${result.channels.size} rows"}). Cloud Firestore sync paused due to daily quota — tap Resume after quota resets."
+                )
+                if (localReport != null) _lastImportReport.value = localReport
+                _feedback.value = "Room SQLite updated offline; cloud sync paused safely (daily quota reached)."
+                refreshServerMetrics()
+                _syncProgress.value = null
+                _isBusy.value = false
+                return@launch
+            }
             _fullMetadataSyncState.value = FullMetadataSyncState(
                 status = FullMetadataSyncStatus.SYNCING,
                 totalDiscovered = result.channels.size,
@@ -913,7 +1243,7 @@ class AdminViewModel(
         val channelById = pendingSyncQueue.associateBy { it.id }
 
         while (pendingSyncOffset < total) {
-            if (pauseRequested) {
+            if (pauseRequested || FirestoreQuotaGuard.isPaused()) {
                 val remaining = (total - pendingSyncOffset).coerceAtLeast(0)
                 val pct = if (total > 0) ((pendingSyncOffset * 100) / total).coerceIn(0, 100) else 0
                 _fullMetadataSyncState.value = _fullMetadataSyncState.value.copy(
@@ -928,11 +1258,19 @@ class AdminViewModel(
                     progressPercent = pct,
                     hasPendingResume = remaining > 0,
                     hasPendingRetry = failedSyncQueue.isNotEmpty(),
-                    statusMessage = "Paused at $pendingSyncOffset / $total ($remaining remaining)."
+                    statusMessage = if (FirestoreQuotaGuard.isPaused()) {
+                        "Cloud paused safely at $pendingSyncOffset / $total (daily quota reached). Offline Room DB remains active."
+                    } else {
+                        "Paused at $pendingSyncOffset / $total ($remaining remaining)."
+                    }
                 )
                 _syncProgress.value = null
                 _isBusy.value = false
-                _feedback.value = "Full metadata sync paused at $pendingSyncOffset / $total records."
+                _feedback.value = if (FirestoreQuotaGuard.isPaused()) {
+                    "Cloud quota reached — paused safely at $pendingSyncOffset / $total. Offline DB stays active."
+                } else {
+                    "Full metadata sync paused at $pendingSyncOffset / $total records."
+                }
                 return
             }
 
@@ -942,7 +1280,7 @@ class AdminViewModel(
                 channels = page,
                 skipDuplicates = true,
                 preserveExistingRecords = true,
-                shouldPause = { false }
+                shouldPause = { pauseRequested || FirestoreQuotaGuard.isPaused() }
             ) { saved, _ ->
                 val done = pendingSyncOffset + saved
                 val pct = if (total > 0) ((done * 100) / total).coerceIn(0, 100) else 0
@@ -1002,8 +1340,8 @@ class AdminViewModel(
                 }
                 pendingSyncOffset = end
             }.onFailure { e ->
-                val isQuota = e.message?.contains("RESOURCE_EXHAUSTED", ignoreCase = true) == true ||
-                    (e as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED
+                val isQuota = FirestoreQuotaGuard.isQuotaExceededError(e) ||
+                    FirestoreQuotaGuard.isPaused()
                 val errReason = e.localizedMessage?.take(140) ?: "Batch write error"
                 if (isQuota) {
                     quotaExceeded = true
@@ -1207,6 +1545,34 @@ class AdminViewModel(
                 "Conflict-safe restore (${parsed.channels.size} backup entries; existing preserved)...",
                 parsed.channels.size
             )
+            val localReport = localCatalogRepository?.let { localRepo ->
+                runCatching { localRepo.createBackupSnapshot("Before Backup JSON restore (${parsed.channels.size})") }
+                runCatching {
+                    localRepo.upsertChannelsLosslessly(
+                        incoming = parsed.channels,
+                        skipDuplicates = true,
+                        preserveExistingRecords = true
+                    )
+                }.getOrNull()
+            }
+            if (localReport != null) refreshAdminRoomViews()
+
+            if (FirestoreQuotaGuard.isPaused()) {
+                val merged = (localReport ?: BulkImportReport()).copy(
+                    totalParsed = parsed.totalRows,
+                    skippedDuplicates = (localReport?.skippedDuplicates ?: 0) + parsed.skippedDuplicatesInInput,
+                    invalidRows = (localReport?.invalidRows ?: 0) + parsed.invalidRows,
+                    sampleDuplicates = (parsed.sampleDuplicates + (localReport?.sampleDuplicates ?: emptyList())).distinct().take(10),
+                    summaryMessage = "Backup Restore saved to Room SQLite (${localReport?.imported ?: 0} restored, ${localReport?.skippedExisting ?: 0} existing kept). Cloud paused (daily quota reached)."
+                )
+                _lastImportReport.value = merged
+                _feedback.value = merged.summaryMessage
+                refreshServerMetrics()
+                _syncProgress.value = null
+                _isBusy.value = false
+                return@launch
+            }
+
             val restoreResult = repository.batchImportChannels(
                 channels = parsed.channels,
                 skipDuplicates = true,
@@ -1236,7 +1602,13 @@ class AdminViewModel(
                 )
                 refreshServerMetrics()
             }.onFailure { e ->
-                _feedback.value = e.localizedMessage ?: "Backup restore failed."
+                if (localReport != null) {
+                    _lastImportReport.value = localReport
+                    _feedback.value = "Restored to Room SQLite (${localReport.summaryMessage}); cloud deferred."
+                    refreshServerMetrics()
+                } else {
+                    _feedback.value = e.localizedMessage ?: "Backup restore failed."
+                }
             }
             _syncProgress.value = null
             _isBusy.value = false
@@ -1251,6 +1623,27 @@ class AdminViewModel(
             if (parsed.isSuccess) {
                 val list = parsed.getOrDefault(emptyList())
                 _syncProgress.value = SyncProgress("Importing ${list.size} streams...", list.size)
+                val localReport = localCatalogRepository?.let { localRepo ->
+                    runCatching { localRepo.createBackupSnapshot("Before M3U import (${list.size})") }
+                    runCatching {
+                        localRepo.upsertChannelsLosslessly(
+                            incoming = list,
+                            skipDuplicates = true,
+                            preserveExistingRecords = true
+                        )
+                    }.getOrNull()
+                }
+                if (localReport != null) refreshAdminRoomViews()
+
+                if (FirestoreQuotaGuard.isPaused()) {
+                    _lastImportReport.value = localReport
+                    _feedback.value = "M3U saved to Room SQLite (${localReport?.summaryMessage ?: "${list.size} streams"}); cloud paused (daily quota)."
+                    refreshServerMetrics()
+                    _syncProgress.value = null
+                    _isBusy.value = false
+                    return@launch
+                }
+
                 val saveRes = repository.batchImportChannels(list, skipDuplicates = true) { saved, total ->
                     _syncProgress.value = SyncProgress("Imported $saved / $total streams...", saved)
                 }
@@ -1265,7 +1658,13 @@ class AdminViewModel(
                     _feedback.value = "M3U Import: ${report.summaryMessage}"
                     refreshServerMetrics()
                 }.onFailure { e ->
-                    _feedback.value = e.localizedMessage ?: "Playlist import failed"
+                    if (localReport != null) {
+                        _lastImportReport.value = localReport
+                        _feedback.value = "M3U saved to Room SQLite (${localReport.summaryMessage}); cloud deferred."
+                        refreshServerMetrics()
+                    } else {
+                        _feedback.value = e.localizedMessage ?: "Playlist import failed"
+                    }
                 }
             } else {
                 _feedback.value = parsed.exceptionOrNull()?.localizedMessage ?: "Invalid M3U playlist"
@@ -1792,10 +2191,11 @@ class AdminViewModel(
                 _lastHealthResults.value = results
                 localRepo.applyHealthCheckResults(results, autoFlagBroken = true)
                 val healthy = results.count { it.isHealthy }
+                val geo = results.count { it.statusCategory == "region_restricted" || it.statusCategory == "geo_restricted" }
                 val expired = results.count { it.statusCategory == "http_404" }
                 val temp = results.count { it.statusCategory == "temporarily_unavailable" || it.statusCategory == "timeout" }
                 val invalid = results.count { it.statusCategory == "invalid_url" }
-                _lastMonitorSummary.value = "Smart batch: $healthy working, $temp temp/timeout, $expired expired, $invalid invalid (${due.size} checked)"
+                _lastMonitorSummary.value = "Smart batch: $healthy working, $geo geo-blocked, $temp temp/timeout, $expired expired, $invalid invalid (${due.size} checked)"
                 _feedback.value = _lastMonitorSummary.value
                 _databaseIntegrityAudit.value = localRepo.runIntegrityAudit(null).copy(
                     databaseSizeBytes = _databaseIntegrityAudit.value?.databaseSizeBytes ?: 0L
@@ -1859,7 +2259,7 @@ class AdminViewModel(
                 reason = (firestoreError ?: error).message.orEmpty(),
                 operation = "listen:$name"
             )
-            _feedback.value = status.userFriendlyMessage()
+            _feedback.value = status.bengaliSummaryMessage()
         }
         Log.w("AdminViewModel", "Error observing $name", firestoreError ?: error)
     }

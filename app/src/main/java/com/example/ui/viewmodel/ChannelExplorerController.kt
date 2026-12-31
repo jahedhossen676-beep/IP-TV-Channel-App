@@ -88,7 +88,10 @@ class ChannelExplorerController(
     fun requestCountryStats(countryCode: String) {
         val cc = countryCode.trim().uppercase()
         if (cc.isEmpty()) return
-        if (_countryStats.value.containsKey(cc)) return
+        if (_countryStats.value.containsKey(cc)) {
+            com.example.data.repository.FirestoreQuotaGuard.recordCacheHit("country_stats:$cc")
+            return
+        }
         val remoteFetcher = remoteCountryStats
         val localFetcher = localCountryStatsProvider
         if (remoteFetcher == null && localFetcher == null) return
@@ -97,17 +100,25 @@ class ChannelExplorerController(
         }
         scope.launch {
             try {
-                val remoteStats = remoteFetcher?.invoke(cc)
+                // Check Room SQLite first: if seeded (30K+ catalog), zero Firestore count reads needed!
                 val localStats = localFetcher?.invoke(cc)
-                val best = when {
-                    remoteStats != null && remoteStats.fromServerAggregation && (localStats == null || remoteStats.totalCount >= localStats.totalCount) ->
-                        remoteStats
-                    localStats != null && localStats.totalCount > 0L ->
-                        localStats.copy(
-                            totalCount = maxOf(localStats.totalCount, remoteStats?.totalCount ?: 0L),
-                            fromServerAggregation = remoteStats?.fromServerAggregation == true
+                if (localStats != null && localStats.totalCount > 0L) {
+                    _countryStats.value = _countryStats.value + (cc to localStats)
+                    if (_countryExplorerState.value.filter.cleanCountryCode == cc) {
+                        _countryExplorerState.value = _countryExplorerState.value.copy(
+                            totalServerRecords = maxOf(_countryExplorerState.value.totalServerRecords, localStats.totalCount)
                         )
-                    else -> remoteStats
+                    }
+                    com.example.data.repository.FirestoreQuotaGuard.recordCacheHit("room_country_stats:$cc")
+                    return@launch
+                }
+                if (com.example.data.repository.FirestoreQuotaGuard.isPaused()) {
+                    return@launch
+                }
+                val remoteStats = remoteFetcher?.invoke(cc)
+                val best = when {
+                    remoteStats != null && (remoteStats.fromServerAggregation || remoteStats.totalCount > 0L) -> remoteStats
+                    else -> localStats
                 }
                 if (best != null && (best.fromServerAggregation || best.totalCount > 0L)) {
                     _countryStats.value = _countryStats.value + (cc to best)

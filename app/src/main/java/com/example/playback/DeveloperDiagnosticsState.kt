@@ -19,8 +19,6 @@ data class DeveloperDiagnosticsSnapshot(
     val iptvApiLastRefreshMs: Long = 0L,
     val iptvApiFromCache: Boolean = false,
     val cachedStreamCount: Int = 0,
-    val tmdbConfigured: Boolean = false,
-    val tmdbLastStatus: String = "Not checked yet",
     val networkStatus: String = "Unknown",
     val playerState: String = "IDLE",
     val playbackError: String = "None",
@@ -63,8 +61,6 @@ data class DeveloperDiagnosticsSnapshot(
         appendLine("Playable-marked entries: $playableChannelCount")
         appendLine("IPTV API last refresh: ${formatLastRefreshLabel()}")
         appendLine("Cached API stream count: $cachedStreamCount")
-        appendLine("TMDB configured: ${if (tmdbConfigured) "Yes (key hidden)" else "No"}")
-        appendLine("TMDB connection status: $tmdbLastStatus")
         appendLine("Network status: $networkStatus")
         appendLine("Player state: $playerState")
         appendLine("Active channel: $activeChannelName")
@@ -113,18 +109,6 @@ object DeveloperDiagnosticsState {
                 iptvApiLastRefreshMs = lastRefreshMs.coerceAtLeast(0L),
                 cachedStreamCount = cachedStreamCount.coerceAtLeast(0),
                 iptvApiFromCache = fromCache
-            )
-        }
-    }
-
-    fun updateTmdbStatus(configured: Boolean, status: String) {
-        val safeStatus = redactErrorMessage(status).ifBlank {
-            if (configured) "Configured (key hidden)" else "Not configured"
-        }
-        _snapshot.update { current ->
-            current.copy(
-                tmdbConfigured = configured,
-                tmdbLastStatus = safeStatus
             )
         }
     }

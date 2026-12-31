@@ -22,7 +22,11 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -67,6 +71,8 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.ZoomOutMap
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -100,9 +106,14 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
+import kotlin.math.abs
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
@@ -169,7 +180,9 @@ import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.LivePulseRed
 import com.example.ui.theme.ObsidianBlack
 import com.example.ui.theme.SoftPurple
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
@@ -188,6 +201,28 @@ private fun buildChannelMediaItem(
     channel: Channel,
     forceAutoSniffMime: Boolean = false
 ): MediaItem = LivePlayerSessionManager.buildChannelMediaItem(channel, forceAutoSniffMime)
+
+internal fun isSameChannelIdentity(
+    expectedChannelId: String,
+    expectedStreamUrl: String,
+    activeChannelId: String,
+    activeStreamUrl: String
+): Boolean {
+    val cleanExpectedId = expectedChannelId.trim()
+    val cleanActiveId = activeChannelId.trim()
+    val cleanExpectedUrl = expectedStreamUrl.trim().lowercase()
+    val cleanActiveUrl = activeStreamUrl.trim().lowercase()
+    return cleanExpectedId.isNotEmpty() &&
+        cleanExpectedId == cleanActiveId &&
+        cleanExpectedUrl.isNotEmpty() &&
+        cleanExpectedUrl == cleanActiveUrl
+}
+
+internal fun shouldRetryAfterHeaderLoad(
+    hadApiLoaded: Boolean,
+    hasFoundHeaders: Boolean,
+    isSameChannel: Boolean
+): Boolean = !hadApiLoaded && hasFoundHeaders && isSameChannel
 
 private fun defaultQualityOptions(): List<VideoQualityOption> = listOf(
     VideoQualityOption(
@@ -229,6 +264,9 @@ fun LivePlayerScreen(
     )
     val backgroundPlayEnabled by preferences.backgroundPlayFlow.collectAsStateWithLifecycle(
         initialValue = true
+    )
+    val userSettings by preferences.userSettingsFlow.collectAsStateWithLifecycle(
+        initialValue = com.example.settings.AppUserSettings()
     )
     val isInPipMode by PlaybackRuntimeState.isInPipMode.collectAsStateWithLifecycle()
 
@@ -388,7 +426,14 @@ fun LivePlayerScreen(
     var isPausedByUser by remember { mutableStateOf(false) }
     var isBuffering by remember { mutableStateOf(true) }
     var isInitialLoading by remember { mutableStateOf(true) }
-    var isFullscreen by remember { mutableStateOf(false) }
+    var isFullscreen by rememberSaveable { mutableStateOf(userSettings.autoFullscreen) }
+    var appliedInitialAutoFullscreen by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(userSettings.autoFullscreen) {
+        if (!appliedInitialAutoFullscreen) {
+            if (userSettings.autoFullscreen) isFullscreen = true
+            appliedInitialAutoFullscreen = true
+        }
+    }
     var isMuted by remember { mutableStateOf(false) }
     var volume by remember { mutableFloatStateOf(1f) }
     val audioBoostPercent by PlaybackRuntimeState.audioBoostPercent.collectAsStateWithLifecycle()
@@ -407,13 +452,21 @@ fun LivePlayerScreen(
     var isReconnecting by remember { mutableStateOf(false) }
     var isNetworkOffline by remember { mutableStateOf(false) }
     var triedAutoSniffFallback by remember { mutableStateOf(false) }
+    var lastHttpErrorCode by remember(currentChannel.id, activeMirrorUrl) { mutableStateOf<Int?>(null) }
+    var triedHeaderReloadUrls by remember(currentChannel.id) { mutableStateOf<Set<String>>(emptySet()) }
+    var headerRetryJob by remember { mutableStateOf<Job?>(null) }
     var showOfficialIntegrationDialog by remember { mutableStateOf(false) }
     var showDeviceChecklistDialog by remember { mutableStateOf(false) }
     var qualityOptions by remember { mutableStateOf(defaultQualityOptions()) }
     var selectedQualityKey by remember { mutableStateOf(preferredQuality.key) }
     var selectedQualityShortLabel by remember { mutableStateOf(preferredQuality.shortLabel) }
     var showQualityMenu by remember { mutableStateOf(false) }
-    var isCropFill by remember { mutableStateOf(false) }
+    var activeAspectMode by rememberSaveable(userSettings.defaultAspectRatio) {
+        mutableStateOf(userSettings.defaultAspectRatio)
+    }
+    val isCropFill = activeAspectMode == com.example.settings.AspectRatioMode.FILL_CROP
+    var zoomScale by remember { mutableFloatStateOf(PlayerZoomHelper.MIN_ZOOM) }
+    var zoomOffset by remember { mutableStateOf(Offset.Zero) }
     var actualVideoWidth by remember { mutableIntStateOf(0) }
     var actualVideoHeight by remember { mutableIntStateOf(0) }
     var hasRenderedFirstFrame by remember { mutableStateOf(false) }
@@ -635,9 +688,15 @@ fun LivePlayerScreen(
         if (switchingFromActiveStream || player.playbackState != Player.STATE_IDLE) {
             player.stop()
         }
+        val shouldStartPlaying = forceReload || userSettings.autoPlayEnabled
+        if (!shouldStartPlaying) {
+            isPausedByUser = true
+            isBuffering = false
+            isInitialLoading = false
+        }
         player.setMediaItem(buildChannelMediaItem(channel), true)
         player.prepare()
-        player.playWhenReady = true
+        player.playWhenReady = shouldStartPlaying
 
         // Pre-prepare lightweight metadata only for immediate prev & next channels (no stream sockets opened)
         if (channelList.size > 1) {
@@ -684,12 +743,17 @@ fun LivePlayerScreen(
             reconnectAttempt = 0
             triedAutoSniffFallback = false
             isBuffering = true
+            isInitialLoading = true
+            hasRenderedFirstFrame = false
+            actualVideoWidth = 0
+            actualVideoHeight = 0
             isReconnecting = false
             errorMessage = null
             val mirrorChannel = baseChannel.copy(streamUrl = nextApiMirror.url, streamFormat = fmt)
             lastLoadedStreamKey = "hls:${mirrorChannel.id}:${mirrorChannel.streamUrl}:${mirrorChannel.playbackMethod}"
             pushLiveStatus(baseChannel.id, LivePlaybackStatus.CONNECTING)
-            player.setMediaItem(buildChannelMediaItem(mirrorChannel))
+            player.stop()
+            player.setMediaItem(buildChannelMediaItem(mirrorChannel), true)
             player.prepare()
             player.playWhenReady = true
             return true
@@ -706,12 +770,17 @@ fun LivePlayerScreen(
             reconnectAttempt = 0
             triedAutoSniffFallback = false
             isBuffering = true
+            isInitialLoading = true
+            hasRenderedFirstFrame = false
+            actualVideoWidth = 0
+            actualVideoHeight = 0
             isReconnecting = false
             errorMessage = null
             val backupChannel = baseChannel.copy(streamUrl = backup.url, streamFormat = backup.streamFormat)
             lastLoadedStreamKey = "hls:${backupChannel.id}:${backupChannel.streamUrl}:${backupChannel.playbackMethod}"
             pushLiveStatus(baseChannel.id, LivePlaybackStatus.CONNECTING)
-            player.setMediaItem(buildChannelMediaItem(backupChannel))
+            player.stop()
+            player.setMediaItem(buildChannelMediaItem(backupChannel), true)
             player.prepare()
             player.playWhenReady = true
             return true
@@ -835,6 +904,7 @@ fun LivePlayerScreen(
                 }
                 val ch = latestChannel
                 val httpCode = findPlaybackHttpStatusCode(error)
+                lastHttpErrorCode = httpCode
                 com.example.playback.DeveloperDiagnosticsState.recordFailedRequest(
                     url = ch.streamUrl,
                     httpStatusCode = httpCode,
@@ -855,6 +925,81 @@ fun LivePlayerScreen(
                         ch.healthStatus.equals("video_offline", ignoreCase = true),
                     hasYouTubeFallback = ytCandidate != null
                 )
+                // Break HTTP 403/401 header deadlock: load iptv-org headers on demand and retry same URL once ONLY if API was not already loaded
+                val errorChannelId = ch.id
+                val normErrorUrl = ch.streamUrl.trim().lowercase()
+                val hadApiLoaded = com.example.data.network.IptvOrgLiveApi.isLoaded
+                if ((httpCode == 403 || httpCode == 401) &&
+                    !hadApiLoaded &&
+                    normErrorUrl.isNotEmpty() &&
+                    normErrorUrl !in triedHeaderReloadUrls &&
+                    !isNetworkOffline &&
+                    !youtubeFallbackActive
+                ) {
+                    triedHeaderReloadUrls = triedHeaderReloadUrls + normErrorUrl
+                    headerRetryJob?.cancel()
+                    headerRetryJob = coroutineScope.launch {
+                        val loaded = com.example.data.network.IptvOrgLiveApi.ensureLoaded(context.applicationContext)
+                        if (loaded) apiLoadedVersion += 1
+                        val stillSameChannel = isActive && isSameChannelIdentity(
+                            expectedChannelId = errorChannelId,
+                            expectedStreamUrl = normErrorUrl,
+                            activeChannelId = latestChannel.id,
+                            activeStreamUrl = latestChannel.streamUrl
+                        )
+                        if (!stillSameChannel) {
+                            return@launch
+                        }
+                        val foundHeaders = if (loaded) {
+                            com.example.data.network.IptvOrgLiveApi.headersForUri(ch.streamUrl)
+                        } else {
+                            emptyMap()
+                        }
+                        if (shouldRetryAfterHeaderLoad(
+                                hadApiLoaded = hadApiLoaded,
+                                hasFoundHeaders = foundHeaders.isNotEmpty(),
+                                isSameChannel = stillSameChannel
+                            )
+                        ) {
+                            Log.i(
+                                "LivePlayer",
+                                "Retrying ${ch.name} (${ch.id}) once after HTTP $httpCode with required headers=${foundHeaders.keys}"
+                            )
+                            isBuffering = true
+                            isInitialLoading = true
+                            errorMessage = null
+                            pushLiveStatus(ch.id, LivePlaybackStatus.CONNECTING)
+                            player.stop()
+                            player.setMediaItem(buildChannelMediaItem(ch, forceAutoSniffMime = triedAutoSniffFallback), true)
+                            player.prepare()
+                            player.playWhenReady = true
+                            return@launch
+                        }
+                        if (failure.shouldTryNextSource && !youtubeFallbackActive && latestTryNextMirror(player, latestRawChannel, false)) {
+                            return@launch
+                        }
+                        if (failure.shouldTryNextSource && ytCandidate != null && !youtubeFallbackActive) {
+                            player.stop()
+                            player.clearMediaItems()
+                            youtubeFallbackActive = true
+                            isInitialLoading = false
+                            isBuffering = false
+                            isReconnecting = false
+                            errorMessage = null
+                            pushLiveStatus(ch.id, LivePlaybackStatus.CONNECTING)
+                            return@launch
+                        }
+                        isInitialLoading = false
+                        isBuffering = false
+                        isReconnecting = false
+                        PlaybackRuntimeState.isPlayingLive = false
+                        PlaybackRuntimeState.notifyPipParamsChanged()
+                        pushLiveStatus(ch.id, failure.runtimeStatus, errorText = failure.userMessageBn)
+                        errorMessage = failure.userMessageBn
+                        sessionLastError = failure.userMessageBn
+                    }
+                    return
+                }
                 if (httpCode != null && httpCode in PERMANENT_HTTP_ERRORS) {
                     val safeLogUrl = ch.streamUrl
                         .substringBefore('?')
@@ -893,11 +1038,12 @@ fun LivePlayerScreen(
                     sessionLastError = failure.userMessageBn
                     return
                 }
-                // Automatic demuxer fallback recovery when server sends raw TS/MP4 under HLS metadata
+                // Automatic demuxer fallback recovery when server sends raw TS/MP4/malformed manifest under HLS metadata
                 val isParseError = error.errorCode in setOf(
                     PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
                     PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+                    PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                    PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
                 )
                 if (isParseError && !triedAutoSniffFallback && ch.isLivePlayable && !isNetworkOffline) {
                     triedAutoSniffFallback = true
@@ -909,7 +1055,7 @@ fun LivePlayerScreen(
                     player.playWhenReady = true
                     return
                 }
-                if (!isNetworkOffline && reconnectAttempt < 2) {
+                if (userSettings.autoRetryPlayback && !isNetworkOffline && reconnectAttempt < 2) {
                     reconnectAttempt += 1
                     isInitialLoading = false
                     isReconnecting = true
@@ -923,7 +1069,9 @@ fun LivePlayerScreen(
                     if (failure.shouldTryNextSource && !youtubeFallbackActive && !isNetworkOffline && latestTryNextMirror(player, latestRawChannel, false)) {
                         return
                     }
-                    if (failure.shouldTryNextSource && ytCandidate != null && !youtubeFallbackActive && !isNetworkOffline) {
+                    if (userSettings.playbackEngineMode == com.example.settings.PlaybackEngineMode.EXOPLAYER_HYBRID &&
+                        failure.shouldTryNextSource && ytCandidate != null && !youtubeFallbackActive && !isNetworkOffline
+                    ) {
                         Log.i(
                             "LivePlayer",
                             "Auto-switching ${ch.name} (${ch.id}) to Official YouTube fallback after retries"
@@ -951,6 +1099,8 @@ fun LivePlayerScreen(
         }
         player.addListener(listener)
         onDispose {
+            headerRetryJob?.cancel()
+            headerRetryJob = null
             player.removeListener(listener)
         }
     }
@@ -1026,7 +1176,7 @@ fun LivePlayerScreen(
                             isReconnecting = false
                             errorMessage = null
                             isBuffering = true
-                            player.setMediaItem(buildChannelMediaItem(ch), true)
+                            player.setMediaItem(buildChannelMediaItem(ch, forceAutoSniffMime = triedAutoSniffFallback), true)
                             player.prepare()
                             player.playWhenReady = true
                         }
@@ -1080,13 +1230,21 @@ fun LivePlayerScreen(
     LaunchedEffect(isReconnecting, reconnectAttempt, effectivePlaybackChannel.id, effectivePlaybackChannel.streamUrl, mediaController, isNetworkOffline, isYouTubeChannel) {
         val player = mediaController ?: return@LaunchedEffect
         if (isReconnecting && reconnectAttempt > 0 && effectivePlaybackChannel.isLivePlayable && !isYouTubeChannel && !isNetworkOffline) {
-            val backoffMs = when (reconnectAttempt) {
-                1 -> 500L
-                2 -> 1_200L
-                else -> 2_000L
+            val backoffMs = if (lastHttpErrorCode == 429) {
+                when (reconnectAttempt) {
+                    1 -> 2_500L
+                    2 -> 4_500L
+                    else -> 6_000L
+                }
+            } else {
+                when (reconnectAttempt) {
+                    1 -> 500L
+                    2 -> 1_200L
+                    else -> 2_000L
+                }
             }
             delay(backoffMs)
-            player.setMediaItem(buildChannelMediaItem(effectivePlaybackChannel), true)
+            player.setMediaItem(buildChannelMediaItem(effectivePlaybackChannel, forceAutoSniffMime = triedAutoSniffFallback), true)
             player.prepare()
             player.playWhenReady = true
             isBuffering = true
@@ -1094,9 +1252,10 @@ fun LivePlayerScreen(
         }
     }
 
-    // Prevent indefinite buffering/loading stall on dead or silent sockets (7.5s fast failover)
+    // Prevent indefinite buffering/loading stall on dead or silent sockets (9.5s balanced failover)
     LaunchedEffect(
         currentChannel.id,
+        effectivePlaybackChannel.streamUrl,
         isYouTubeChannel,
         isInitialLoading,
         isBuffering,
@@ -1106,7 +1265,7 @@ fun LivePlayerScreen(
         errorMessage,
         isNetworkOffline
     ) {
-        if (currentChannel.isLivePlayable &&
+        if (effectivePlaybackChannel.isLivePlayable &&
             !isYouTubeChannel &&
             (isInitialLoading || isBuffering) &&
             !isReconnecting &&
@@ -1115,8 +1274,14 @@ fun LivePlayerScreen(
             errorMessage == null &&
             !isNetworkOffline
         ) {
-            delay(7_500L)
-            if (reconnectAttempt < 1) {
+            val baseTimeoutMs = userSettings.connectionTimeoutSeconds.coerceIn(5, 20) * 1_000L
+            val stallTimeoutMs = when (activeNetworkTier) {
+                NetworkSpeedTier.SLOW_CELLULAR -> baseTimeoutMs + 3_500L
+                NetworkSpeedTier.MODERATE -> baseTimeoutMs + 1_500L
+                NetworkSpeedTier.FAST -> baseTimeoutMs
+            }
+            delay(stallTimeoutMs)
+            if (userSettings.autoRetryPlayback && reconnectAttempt < 1) {
                 reconnectAttempt += 1
                 isInitialLoading = false
                 isReconnecting = true
@@ -1129,7 +1294,9 @@ fun LivePlayerScreen(
                 }
                 if (!youtubeFallbackActive && mediaController?.let { trySwitchToNextLiveMirror(it, currentChannel) } == true) {
                     Log.w("LivePlayer", "HLS startup timeout for ${currentChannel.name} (${currentChannel.id}); switched to alternate live mirror")
-                } else if (youtubeFallbackCandidate != null && !youtubeFallbackActive) {
+                } else if (userSettings.playbackEngineMode == com.example.settings.PlaybackEngineMode.EXOPLAYER_HYBRID &&
+                    youtubeFallbackCandidate != null && !youtubeFallbackActive
+                ) {
                     Log.w(
                         "LivePlayer",
                         "HLS startup timeout for ${currentChannel.name} (${currentChannel.id}); switching to Official YouTube fallback"
@@ -1160,12 +1327,38 @@ fun LivePlayerScreen(
 
     // Reset per-channel telemetry safely when switching channels without re-creating captured MutableStates
     LaunchedEffect(currentChannel.id) {
+        headerRetryJob?.cancel()
+        headerRetryJob = null
         sessionFirstFrameObserved = false
         sessionBufferingCount = 0
         sessionLastError = null
         sessionYtOnReady = false
         sessionYtStateCode = null
         sessionYtErrorCode = null
+        zoomScale = PlayerZoomHelper.MIN_ZOOM
+        zoomOffset = Offset.Zero
+    }
+
+    LaunchedEffect(isInPipMode) {
+        if (isInPipMode) {
+            zoomScale = PlayerZoomHelper.MIN_ZOOM
+            zoomOffset = Offset.Zero
+        }
+    }
+
+    LaunchedEffect(playerBoxSize) {
+        if (!PlayerZoomHelper.isZoomed(zoomScale)) {
+            zoomOffset = Offset.Zero
+        } else if (playerBoxSize.width > 0 && playerBoxSize.height > 0) {
+            val (cx, cy) = PlayerZoomHelper.clampOffset(
+                offsetX = zoomOffset.x,
+                offsetY = zoomOffset.y,
+                scale = zoomScale,
+                containerWidthPx = playerBoxSize.width.toFloat(),
+                containerHeightPx = playerBoxSize.height.toFloat()
+            )
+            zoomOffset = Offset(cx, cy)
+        }
     }
 
     // Load current channel when controller connects or channel changes
@@ -1198,10 +1391,26 @@ fun LivePlayerScreen(
         }
     }
 
+    // Sync live subtitle & preferred audio language preferences onto active player
+    LaunchedEffect(mediaController, userSettings.subtitlesEnabled, userSettings.preferredAudioLanguage) {
+        val player = mediaController ?: return@LaunchedEffect
+        val builder = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(androidx.media3.common.C.TRACK_TYPE_TEXT, !userSettings.subtitlesEnabled)
+        val audioLang = userSettings.preferredAudioLanguage.trim()
+        if (audioLang.isNotEmpty()) {
+            builder.setPreferredAudioLanguage(audioLang)
+        } else {
+            builder.setPreferredAudioLanguage(null)
+        }
+        player.trackSelectionParameters = builder.build()
+    }
+
     // Keep screen on & handle fullscreen orientation + system bars
-    DisposableEffect(isFullscreen, isInPipMode, activity) {
-        if (!isInPipMode) {
+    DisposableEffect(isFullscreen, isInPipMode, activity, userSettings.keepScreenOn, userSettings.screenOrientationPref) {
+        if (!isInPipMode && userSettings.keepScreenOn) {
             activity?.window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            activity?.window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         }
         val window = activity?.window
         if (window != null && !isInPipMode) {
@@ -1209,10 +1418,18 @@ fun LivePlayerScreen(
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             if (isFullscreen) {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                activity.requestedOrientation = when (userSettings.screenOrientationPref) {
+                    com.example.settings.ScreenOrientationPref.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    com.example.settings.ScreenOrientationPref.LANDSCAPE,
+                    com.example.settings.ScreenOrientationPref.AUTO_ROTATE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
                 controller.hide(WindowInsetsCompat.Type.systemBars())
             } else {
-                activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                activity.requestedOrientation = when (userSettings.screenOrientationPref) {
+                    com.example.settings.ScreenOrientationPref.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    com.example.settings.ScreenOrientationPref.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    com.example.settings.ScreenOrientationPref.AUTO_ROTATE -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
                 controller.show(WindowInsetsCompat.Type.systemBars())
             }
         }
@@ -1302,44 +1519,109 @@ fun LivePlayerScreen(
             } else {
                 Modifier
                     .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
+                    .aspectRatio(
+                        if (activeAspectMode == com.example.settings.AspectRatioMode.RATIO_4_3) 4f / 3f else 16f / 9f
+                    )
             })
                 .background(ObsidianBlack)
+                .clipToBounds()
                 .onSizeChanged { playerBoxSize = it }
-                .pointerInput(mediaController, isInPipMode, isYouTubeChannel, playerBoxSize) {
+                .pointerInput(isInPipMode, isYouTubeChannel, userSettings.playerGesturesEnabled) {
                     if (isInPipMode || isYouTubeChannel) return@pointerInput
-                    var dragRightSide = false
-                    var dragBrightness = brightnessFraction
-                    var dragVolume = volumePercent / 100f
-                    detectVerticalDragGestures(
-                        onDragStart = { startOffset ->
-                            val w = playerBoxSize.width.coerceAtLeast(size.width).coerceAtLeast(2)
-                            dragRightSide = startOffset.x >= (w / 2f)
-                            dragBrightness = brightnessFraction
-                            dragVolume = PlayerDeviceControls.readEffectiveVolumeBoostPercent(context, mediaController) / 100f
-                        },
-                        onVerticalDrag = { change, dragAmount ->
-                            change.consume()
-                            val h = playerBoxSize.height.coerceAtLeast(size.height).coerceAtLeast(180).toFloat()
-                            val delta = -dragAmount / (h * 0.72f)
-                            if (dragRightSide) {
-                                dragVolume = (dragVolume + delta * 2.0f).coerceIn(0f, 2.0f)
-                                updateVolumeAndBoost((dragVolume * 100f).roundToInt(), showHud = true)
+                    detectTapGestures(
+                        onTap = { controlsVisible = !controlsVisible },
+                        onDoubleTap = {
+                            if (!userSettings.playerGesturesEnabled) return@detectTapGestures
+                            val nextScale = PlayerZoomHelper.nextDoubleTapScale(zoomScale)
+                            zoomScale = nextScale
+                            if (!PlayerZoomHelper.isZoomed(nextScale)) {
+                                zoomOffset = Offset.Zero
                             } else {
-                                dragBrightness = (dragBrightness + delta).coerceIn(0.02f, 1.0f)
-                                brightnessFraction = PlayerDeviceControls.applyWindowBrightness(activity?.window, dragBrightness)
-                                activeGestureHud = PlayerGestureKind.BRIGHTNESS to (brightnessFraction * 100f).roundToInt().coerceIn(2, 100)
-                                gestureHudNonce += 1
+                                val w = playerBoxSize.width.coerceAtLeast(size.width).toFloat()
+                                val h = playerBoxSize.height.coerceAtLeast(size.height).toFloat()
+                                val (cx, cy) = PlayerZoomHelper.clampOffset(zoomOffset.x, zoomOffset.y, nextScale, w, h)
+                                zoomOffset = Offset(cx, cy)
                             }
+                            controlsVisible = true
                         }
                     )
                 }
-                .clickable(
-                    enabled = !isInPipMode && !isYouTubeChannel,
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null
-                ) {
-                    controlsVisible = !controlsVisible
+                .pointerInput(mediaController, isInPipMode, isYouTubeChannel, playerBoxSize, userSettings.playerGesturesEnabled) {
+                    if (isInPipMode || isYouTubeChannel || !userSettings.playerGesturesEnabled) return@pointerInput
+                    awaitEachGesture {
+                        val firstDown = awaitFirstDown(requireUnconsumed = false)
+                        val widthPx = playerBoxSize.width.coerceAtLeast(size.width).coerceAtLeast(2).toFloat()
+                        val heightPx = playerBoxSize.height.coerceAtLeast(size.height).coerceAtLeast(180).toFloat()
+                        val dragRightSide = firstDown.position.x >= (widthPx / 2f)
+                        var dragBrightness = brightnessFraction
+                        var dragVolume = PlayerDeviceControls.readEffectiveVolumeBoostPercent(context, mediaController) / 100f
+                        var gestureMode = 0 // 0 = undecided, 1 = vertical brightness/vol, 2 = zoom/pan
+                        var accumulatedDy = 0f
+
+                        do {
+                            val event = awaitPointerEvent()
+                            val activePointers = event.changes.count { it.pressed }
+
+                            if (activePointers >= 2) {
+                                // Two-finger pinch-to-zoom & pan takes priority anytime
+                                gestureMode = 2
+                                val zoomChange = event.calculateZoom()
+                                val panChange = event.calculatePan()
+                                val newScale = PlayerZoomHelper.clampScale(zoomScale * zoomChange)
+                                zoomScale = newScale
+                                if (PlayerZoomHelper.isZoomed(newScale)) {
+                                    val (cx, cy) = PlayerZoomHelper.clampOffset(
+                                        zoomOffset.x + panChange.x,
+                                        zoomOffset.y + panChange.y,
+                                        newScale,
+                                        widthPx,
+                                        heightPx
+                                    )
+                                    zoomOffset = Offset(cx, cy)
+                                } else {
+                                    zoomOffset = Offset.Zero
+                                }
+                                event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            } else if (activePointers == 1 && gestureMode != 2) {
+                                val change = event.changes.firstOrNull { it.pressed } ?: continue
+                                val delta = change.position - change.previousPosition
+                                if (delta == Offset.Zero) continue
+
+                                if (PlayerZoomHelper.isZoomed(zoomScale)) {
+                                    // Pan smoothly when zoomed in
+                                    gestureMode = 2
+                                    val (cx, cy) = PlayerZoomHelper.clampOffset(
+                                        zoomOffset.x + delta.x,
+                                        zoomOffset.y + delta.y,
+                                        zoomScale,
+                                        widthPx,
+                                        heightPx
+                                    )
+                                    zoomOffset = Offset(cx, cy)
+                                    change.consume()
+                                } else {
+                                    // Preserve existing left/right vertical brightness & volume swipe when unzoomed
+                                    accumulatedDy += delta.y
+                                    if (gestureMode == 0 && abs(accumulatedDy) > viewConfiguration.touchSlop * 0.6f && abs(delta.y) >= abs(delta.x)) {
+                                        gestureMode = 1
+                                    }
+                                    if (gestureMode == 1) {
+                                        change.consume()
+                                        val normDelta = -delta.y / (heightPx * 0.72f)
+                                        if (dragRightSide) {
+                                            dragVolume = (dragVolume + normDelta * 2.0f).coerceIn(0f, 2.0f)
+                                            updateVolumeAndBoost((dragVolume * 100f).roundToInt(), showHud = true)
+                                        } else {
+                                            dragBrightness = (dragBrightness + normDelta).coerceIn(0.02f, 1.0f)
+                                            brightnessFraction = PlayerDeviceControls.applyWindowBrightness(activity?.window, dragBrightness)
+                                            activeGestureHud = PlayerGestureKind.BRIGHTNESS to (brightnessFraction * 100f).roundToInt().coerceIn(2, 100)
+                                            gestureHudNonce += 1
+                                        }
+                                    }
+                                }
+                            }
+                        } while (event.changes.any { it.pressed })
+                    }
                 }
         ) {
             if (isYouTubeChannel) {
@@ -1425,11 +1707,67 @@ fun LivePlayerScreen(
                 )
             } else {
             mediaController?.let { player ->
+                val frameModifier = when (activeAspectMode) {
+                    com.example.settings.AspectRatioMode.RATIO_16_9 -> if (isFullscreen) {
+                        Modifier.align(Alignment.Center).aspectRatio(16f / 9f)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                    com.example.settings.AspectRatioMode.RATIO_4_3 -> if (isFullscreen) {
+                        Modifier.align(Alignment.Center).aspectRatio(4f / 3f)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }
+                    else -> Modifier.fillMaxSize()
+                }
                 ContentFrame(
                     player = player,
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = frameModifier
+                        .graphicsLayer {
+                            scaleX = zoomScale
+                            scaleY = zoomScale
+                            translationX = zoomOffset.x
+                            translationY = zoomOffset.y
+                        },
                     contentScale = if (isCropFill) ContentScale.Crop else ContentScale.Fit
                 )
+            }
+
+            // Zoom level badge + quick Reset chip when zoomed in
+            if (!isInPipMode && PlayerZoomHelper.isZoomed(zoomScale)) {
+                Surface(
+                    shape = RoundedCornerShape(50),
+                    color = DeepNavy.copy(alpha = 0.86f),
+                    border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.65f)),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = if (controlsVisible) 58.dp else 12.dp)
+                        .minimumInteractiveComponentSize()
+                        .clickable {
+                            zoomScale = PlayerZoomHelper.MIN_ZOOM
+                            zoomOffset = Offset.Zero
+                        }
+                        .testTag("player_zoom_reset_chip")
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.ZoomOutMap,
+                            contentDescription = stringResource(R.string.cd_zoom_reset),
+                            tint = ElectricBlueBright,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            text = "${PlayerZoomHelper.formatZoomLabel(zoomScale)} • Reset",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
+                            color = CrispWhite
+                        )
+                    }
+                }
             }
 
             // Buffering / Reconnecting Overlay: hides frozen previous-channel frame until new first frame renders
@@ -2118,13 +2456,33 @@ fun LivePlayerScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { isCropFill = !isCropFill },
+                                    onClick = {
+                                        val nextScale = PlayerZoomHelper.nextQuickZoomStep(zoomScale)
+                                        zoomScale = nextScale
+                                        if (!PlayerZoomHelper.isZoomed(nextScale)) {
+                                            zoomOffset = Offset.Zero
+                                        }
+                                    },
+                                    modifier = Modifier.testTag("player_zoom_button")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ZoomIn,
+                                        contentDescription = stringResource(R.string.cd_zoom_in),
+                                        tint = if (PlayerZoomHelper.isZoomed(zoomScale)) ElectricBlueBright else CrispWhite
+                                    )
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val values = com.example.settings.AspectRatioMode.entries
+                                        val nextIdx = (values.indexOf(activeAspectMode) + 1) % values.size
+                                        activeAspectMode = values[nextIdx]
+                                    },
                                     modifier = Modifier.testTag("player_aspect_button")
                                 ) {
                                     Icon(
                                         imageVector = Icons.Filled.AspectRatio,
-                                        contentDescription = if (isCropFill) "Fit video" else "Fill screen",
-                                        tint = if (isCropFill) ElectricBlueBright else CrispWhite
+                                        contentDescription = activeAspectMode.label,
+                                        tint = if (activeAspectMode != com.example.settings.AspectRatioMode.FIT) ElectricBlueBright else CrispWhite
                                     )
                                 }
                                 IconButton(
@@ -2140,7 +2498,11 @@ fun LivePlayerScreen(
                             }
                         }
                         Text(
-                            text = "← Swipe Left: Brightness  |  Swipe Right: Volume & 200% Voice+ →",
+                            text = if (PlayerZoomHelper.isZoomed(zoomScale)) {
+                                "Zoom ${PlayerZoomHelper.formatZoomLabel(zoomScale)} • Drag to pan  |  Double-tap or tap Reset"
+                            } else {
+                                "Pinch / Double-tap: Zoom  |  Left: Brightness  |  Right: Volume"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = CrispWhite.copy(alpha = 0.72f),
                             maxLines = 1,

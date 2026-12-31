@@ -46,6 +46,37 @@ interface ChannelDao {
     @Query(
         """
         SELECT
+            COUNT(*) AS totalCount,
+            COALESCE(SUM(CASE WHEN isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS livePlayableCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'VERIFIED WORKING' THEN 1 ELSE 0 END), 0) AS verifiedWorkingCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'OFFICIAL YOUTUBE LIVE' THEN 1 ELSE 0 END), 0) AS youtubeLiveCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'PENDING VERIFICATION' THEN 1 ELSE 0 END), 0) AS pendingVerificationCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'METADATA ONLY' THEN 1 ELSE 0 END), 0) AS metadataOnlyCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'BROKEN / UNAVAILABLE' THEN 1 ELSE 0 END), 0) AS brokenUnavailableCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'AUTHORIZATION REQUIRED' THEN 1 ELSE 0 END), 0) AS authRequiredCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'GEO RESTRICTED' THEN 1 ELSE 0 END), 0) AS geoRestrictedCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'VOD / OFFLINE' THEN 1 ELSE 0 END), 0) AS vodOfflineCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'DISABLED' THEN 1 ELSE 0 END), 0) AS disabledCount,
+            COALESCE(SUM(CASE WHEN status = 'invalid_url' OR healthStatus = 'invalid_url' THEN 1 ELSE 0 END), 0) AS invalidUrlCount,
+            COALESCE(SUM(CASE WHEN healthStatus IN ('http_404', 'http_410', 'expired') THEN 1 ELSE 0 END), 0) AS expiredOr404Count,
+            COALESCE(SUM(CASE WHEN healthStatus IN ('temporarily_unavailable', 'timeout') THEN 1 ELSE 0 END), 0) AS temporarilyUnavailableCount,
+            COALESCE(SUM(CASE WHEN logoUrl = '' THEN 1 ELSE 0 END), 0) AS missingLogoCount,
+            COALESCE(SUM(CASE WHEN logoUrl LIKE 'https://%' THEN 1 ELSE 0 END), 0) AS httpsLogoCount,
+            COALESCE(SUM(CASE WHEN logoUrl LIKE 'http://%' THEN 1 ELSE 0 END), 0) AS httpLogoCount,
+            COUNT(DISTINCT CASE WHEN countryCode != '' THEN countryCode END) AS countriesActiveCount,
+            COUNT(DISTINCT CASE WHEN category != '' THEN category END) AS categoriesActiveCount,
+            COALESCE(SUM(CASE WHEN countryCode = 'BD' THEN 1 ELSE 0 END), 0) AS bdTotalCount,
+            COALESCE(SUM(CASE WHEN countryCode = 'BD' AND isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS bdLiveCount,
+            COALESCE(SUM(CASE WHEN countryCode = 'IN' THEN 1 ELSE 0 END), 0) AS inTotalCount,
+            COALESCE(SUM(CASE WHEN countryCode = 'IN' AND isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS inLiveCount
+        FROM channels
+        """
+    )
+    suspend fun getGlobalStatsSnapshot(): GlobalStatsRow
+
+    @Query(
+        """
+        SELECT
             countryCode,
             COUNT(*) AS totalCount,
             COALESCE(SUM(CASE WHEN isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS livePlayableCount,
@@ -62,6 +93,22 @@ interface ChannelDao {
     @Query(
         """
         SELECT
+            countryCode,
+            COUNT(*) AS totalCount,
+            COALESCE(SUM(CASE WHEN isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS livePlayableCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'VERIFIED WORKING' THEN 1 ELSE 0 END), 0) AS verifiedWorkingCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'PENDING VERIFICATION' THEN 1 ELSE 0 END), 0) AS pendingVerificationCount,
+            COALESCE(SUM(CASE WHEN advancedStatusLabel = 'METADATA ONLY' THEN 1 ELSE 0 END), 0) AS metadataOnlyCount
+        FROM channels
+        WHERE countryCode != ''
+        GROUP BY countryCode
+        """
+    )
+    suspend fun getCountryAggregatesSnapshot(): List<CountryAggregateRow>
+
+    @Query(
+        """
+        SELECT
             category,
             COUNT(*) AS totalCount,
             COALESCE(SUM(CASE WHEN isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS livePlayableCount
@@ -71,6 +118,19 @@ interface ChannelDao {
         """
     )
     fun observeCategoryAggregates(): Flow<List<CategoryAggregateRow>>
+
+    @Query(
+        """
+        SELECT
+            category,
+            COUNT(*) AS totalCount,
+            COALESCE(SUM(CASE WHEN isLivePlayableCol = 1 THEN 1 ELSE 0 END), 0) AS livePlayableCount
+        FROM channels
+        WHERE category != ''
+        GROUP BY category
+        """
+    )
+    suspend fun getCategoryAggregatesSnapshot(): List<CategoryAggregateRow>
 
     @Query("SELECT COUNT(*) FROM channels")
     suspend fun countAll(): Long
@@ -112,10 +172,10 @@ interface ChannelDao {
     @Query("SELECT DISTINCT language FROM channels WHERE countryCode = :countryCode AND language != '' ORDER BY language ASC")
     suspend fun getDistinctLanguagesForCountry(countryCode: String): List<String>
 
-    @Query("SELECT DISTINCT countryName FROM channels WHERE category = :category AND countryName != '' ORDER BY countryName ASC")
+    @Query("SELECT DISTINCT countryName FROM channels WHERE category = :category COLLATE NOCASE AND countryName != '' ORDER BY countryName ASC")
     suspend fun getDistinctCountriesForCategory(category: String): List<String>
 
-    @Query("SELECT DISTINCT language FROM channels WHERE category = :category AND language != '' ORDER BY language ASC")
+    @Query("SELECT DISTINCT language FROM channels WHERE category = :category COLLATE NOCASE AND language != '' ORDER BY language ASC")
     suspend fun getDistinctLanguagesForCategory(category: String): List<String>
 
     @RawQuery

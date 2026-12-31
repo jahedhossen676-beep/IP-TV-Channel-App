@@ -12,13 +12,14 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
-import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.example.data.model.Channel
 import com.example.data.model.ChannelStatus
 import kotlinx.coroutines.CompletableDeferred
@@ -110,7 +111,8 @@ object PlaybackErrorClassifier {
         exoErrorCode in setOf(
             PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
             PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
-            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+            PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
         ) -> DetailedPlaybackErrorCode.UNSUPPORTED_FORMAT
         exoErrorCode in setOf(
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
@@ -214,7 +216,8 @@ class RealPlaybackVerifier(
         }
 
         val hasValidId = ytVideoId.isNotBlank() || ytChannelId.isNotBlank()
-        val isVerified = hasValidId && channel.status == ChannelStatus.ACTIVE.value && (channel.streamVerified || channel.hasYouTubeLiveVideo)
+        // Never mark a YouTube live channel as verifiedWorking without explicit stream verification.
+        val isVerified = hasValidId && channel.status == ChannelStatus.ACTIVE.value && channel.streamVerified
 
         return RealPlaybackVerificationResult(
             channelId = channel.id,
@@ -249,12 +252,14 @@ class RealPlaybackVerifier(
         var videoHeight = 0
         var httpStatusCode: Int? = null
 
+        var triedAutoSniff = false
+
         try {
-            val httpDataSourceFactory = DefaultHttpDataSource.Factory()
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(8_000)
-                .setReadTimeoutMs(10_000)
-                .setUserAgent("Mozilla/5.0 (Linux; Android 14) IP-TV-Channel-QA/2.1")
+            val httpDataSourceFactory = PooledOkHttpDataSourceFactory(StreamingHttpPool.client)
+                .setDefaultRequestProperties(mapOf("Accept" to "*/*"))
+            (httpDataSourceFactory as? PooledOkHttpDataSourceFactory)?.setUserAgent(
+                "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+            )
             val baseDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
             val dataSourceFactory = ResolvingDataSource.Factory(baseDataSourceFactory) { dataSpec ->
                 val uriStr = dataSpec.uri.toString()
@@ -267,19 +272,36 @@ class RealPlaybackVerifier(
             }
 
             val loadControl = DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1_500, 5_000, 1_000, 1_500)
+                .setBufferDurationsMs(2_000, 6_000, 1_000, 1_800)
                 .setPrioritizeTimeOverSizeThresholds(true)
                 .build()
 
             val renderersFactory = DefaultRenderersFactory(context)
                 .setEnableDecoderFallback(true)
 
-            val trackSelector = DefaultTrackSelector(context)
+            val trackSelector = DefaultTrackSelector(context).apply {
+                setParameters(
+                    buildUponParameters()
+                        .setAllowVideoMixedMimeTypeAdaptiveness(true)
+                        .setAllowVideoNonSeamlessAdaptiveness(true)
+                        .setAllowAudioMixedMimeTypeAdaptiveness(true)
+                        .setAllowAudioMixedChannelCountAdaptiveness(true)
+                        .setAllowAudioMixedSampleRateAdaptiveness(true)
+                        .build()
+                )
+            }
+
+            val extractorsFactory = DefaultExtractorsFactory()
+                .setConstantBitrateSeekingEnabled(false)
+                .setTsExtractorFlags(
+                    DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                        DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                )
 
             player = ExoPlayer.Builder(context, renderersFactory)
                 .setTrackSelector(trackSelector)
                 .setLoadControl(loadControl)
-                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
+                .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory))
                 .build()
 
             val listener = object : Player.Listener {
@@ -332,6 +354,24 @@ class RealPlaybackVerifier(
                 }
 
                 override fun onPlayerError(error: PlaybackException) {
+                    if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                        player?.seekToDefaultPosition()
+                        player?.prepare()
+                        return
+                    }
+                    val isParseError = error.errorCode in setOf(
+                        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                        PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+                        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+                        PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED
+                    )
+                    if (isParseError && !triedAutoSniff) {
+                        triedAutoSniff = true
+                        player?.setMediaItem(MediaItem.Builder().setUri(channel.streamUrl).build())
+                        player?.prepare()
+                        player?.playWhenReady = true
+                        return
+                    }
                     httpStatusCode = findPlaybackHttpStatusCode(error)
                     val errCode = PlaybackErrorClassifier.classifyDetailedErrorCode(
                         exoErrorCode = error.errorCode,

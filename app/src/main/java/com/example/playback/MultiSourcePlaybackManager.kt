@@ -261,9 +261,9 @@ object MultiSourcePlaybackManager {
             isGeoRestricted || httpStatusCode == 451 -> StreamFailureClassification(
                 runtimeStatus = LivePlaybackStatus.STREAM_ERROR,
                 userTitleBn = "অঞ্চলগত সীমাবদ্ধতা",
-                userMessageBn = "এই চ্যানেলটি আপনার বর্তমান অঞ্চলে সম্প্রচারিত হচ্ছে না। অফিসিয়াল পোর্টালে দেখতে পারেন।",
+                userMessageBn = "এই চ্যানেলটি আপনার বর্তমান অঞ্চলে সম্প্রচারিত হচ্ছে না (Geo Restricted)। অফিসিয়াল পোর্টাল বা অন্য নেটওয়ার্কে চেষ্টা করুন।",
                 developerDetail = devDetail,
-                isPermanent = true,
+                isPermanent = false,
                 shouldTryNextSource = true
             )
             isAuthRequired || httpStatusCode == 401 || httpStatusCode == 403 -> StreamFailureClassification(
@@ -298,7 +298,7 @@ object MultiSourcePlaybackManager {
                 isPermanent = false,
                 shouldTryNextSource = true
             )
-            errorCode in setOf(3001, 3002, 3004, 4001, 4003, 4004) -> StreamFailureClassification(
+            errorCode in setOf(3001, 3002, 3003, 3004, 4001, 4003, 4004) -> StreamFailureClassification(
                 runtimeStatus = LivePlaybackStatus.STREAM_ERROR,
                 userTitleBn = "ভিডিও চালু করা যায়নি",
                 userMessageBn = "এই চ্যানেলের ভিডিও ফরম্যাটটি এই ডিভাইসে সমর্থিত নয়। অন্য সোর্স বা পরের চ্যানেল চেষ্টা করুন।",

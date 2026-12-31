@@ -19,8 +19,6 @@
         <domain includeSubdomains="true">windows.net</domain>
         <domain includeSubdomains="true">btvlive.gov.bd</domain>
         <domain includeSubdomains="true">tsports.com.bd</domain>
-        <domain includeSubdomains="true">themoviedb.org</domain>
-        <domain includeSubdomains="true">tmdb.org</domain>
     </domain-config>
 
     <!-- Preserve cleartext HTTP compatibility for arbitrary public worldwide IPTV CDN streams alongside system-trusted HTTPS -->

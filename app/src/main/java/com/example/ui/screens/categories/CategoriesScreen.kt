@@ -126,20 +126,31 @@ fun CategoriesScreen(
                     rowItems.forEach { cat ->
                         val spec = ExplorerCatalogSpecs.findCategorySpec(cat.name)
                         val count = if (spec != null && spec.usesKeywordRefinement) {
-                            maxOf(
-                                channels.count { ch ->
-                                    val parentOk = ch.category.equals(spec.firestoreCategory, true) ||
+                            val localRefined = channels.count { ch ->
+                                val directOk = spec.matchAllCategoriesWhenKeywordRefined && (
+                                    ch.category.equals(spec.firestoreCategory, true) ||
                                         ch.category.equals(spec.displayName, true)
-                                    val hay = "${ch.name} ${ch.description} ${ch.category}".lowercase()
-                                    parentOk && spec.keywordRefinements.any { hay.contains(it) }
-                                },
-                                categoryCounts[spec.displayName.lowercase()] ?: 0
-                            )
+                                    )
+                                val parentOk = ch.category.equals(spec.firestoreCategory, true) ||
+                                    ch.category.equals(spec.displayName, true) ||
+                                    spec.alternateCategories.any { ch.category.equals(it, true) }
+                                val hay = "${ch.name} ${ch.description} ${ch.category}".lowercase()
+                                directOk || (parentOk && spec.keywordRefinements.any { hay.contains(it) })
+                            }
+                            if (spec.matchAllCategoriesWhenKeywordRefined) {
+                                maxOf(
+                                    localRefined,
+                                    categoryCounts[spec.firestoreCategory.lowercase()] ?: 0,
+                                    categoryCounts[spec.displayName.lowercase()] ?: 0
+                                )
+                            } else {
+                                maxOf(localRefined, categoryCounts[spec.displayName.lowercase()] ?: 0)
+                            }
                         } else if (spec != null) {
-                            maxOf(
-                                categoryCounts[spec.firestoreCategory.lowercase()] ?: 0,
-                                categoryCounts[cat.name.lowercase()] ?: 0
-                            )
+                            val combinedDb = spec.allNormalizedCategories
+                                .distinctBy { it.lowercase() }
+                                .sumOf { categoryCounts[it.lowercase()] ?: 0 }
+                            maxOf(combinedDb, categoryCounts[cat.name.lowercase()] ?: 0)
                         } else {
                             categoryCounts[cat.name.lowercase()] ?: 0
                         }

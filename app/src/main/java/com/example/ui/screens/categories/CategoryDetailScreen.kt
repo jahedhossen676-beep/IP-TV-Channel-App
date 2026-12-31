@@ -95,15 +95,20 @@ fun CategoryDetailScreen(
             remoteState.items
         } else if (catSpec != null && catSpec.usesKeywordRefinement) {
             allChannels.filter { ch ->
+                val directOk = catSpec.matchAllCategoriesWhenKeywordRefined && (
+                    ch.category.equals(catSpec.firestoreCategory, true) ||
+                        ch.category.equals(catSpec.displayName, true)
+                    )
                 val parentOk = ch.category.equals(catSpec.firestoreCategory, true) ||
-                    ch.category.equals(catSpec.displayName, true)
+                    ch.category.equals(catSpec.displayName, true) ||
+                    catSpec.alternateCategories.any { ch.category.equals(it, true) }
                 val hay = "${ch.name} ${ch.description} ${ch.category}".lowercase()
-                parentOk && catSpec.keywordRefinements.any { hay.contains(it) }
+                directOk || (parentOk && catSpec.keywordRefinements.any { hay.contains(it) })
             }
         } else if (catSpec != null) {
-            allChannels.filter {
-                it.category.equals(catSpec.firestoreCategory, true) ||
-                    it.category.equals(categoryName, true)
+            allChannels.filter { ch ->
+                catSpec.allNormalizedCategories.any { ch.category.equals(it, true) } ||
+                    ch.category.equals(categoryName, true)
             }
         } else {
             allChannels.filter { it.category.equals(categoryName, ignoreCase = true) }
@@ -122,7 +127,9 @@ fun CategoryDetailScreen(
         if (onLoadCategory != null) {
             val cc = if (selectedCountry == "All") "" else {
                 WorldCountriesCatalog.allCountries.firstOrNull {
-                    it.name.equals(selectedCountry, true) || it.code.equals(selectedCountry, true)
+                    it.name.equals(selectedCountry, true) ||
+                        it.effectiveBengaliName().equals(selectedCountry, true) ||
+                        it.code.equals(selectedCountry, true)
                 }?.code ?: categoryChannels.firstOrNull {
                     it.countryName.equals(selectedCountry, true) || it.countryCode.equals(selectedCountry, true)
                 }?.countryCode.orEmpty()
@@ -180,13 +187,24 @@ fun CategoryDetailScreen(
     }
 
     val filtered = remember(categoryChannels, selectedCountry, selectedLanguage, searchQuery, activeStrictStatus) {
+        val selectedCountryCodes = if (selectedCountry == "All") emptySet() else {
+            WorldCountriesCatalog.findCountryCodesMatchingQuery(selectedCountry)
+        }
+        val queryCountryCodes = if (searchQuery.isBlank()) emptySet() else {
+            WorldCountriesCatalog.findCountryCodesMatchingQuery(searchQuery)
+        }
         categoryChannels.filter { ch ->
-            val matchCountry = selectedCountry == "All" || ch.countryName.equals(selectedCountry, ignoreCase = true)
+            val matchCountry = selectedCountry == "All" ||
+                ch.countryName.equals(selectedCountry, ignoreCase = true) ||
+                ch.countryCode.equals(selectedCountry, ignoreCase = true) ||
+                (selectedCountryCodes.isNotEmpty() && ch.countryCode.uppercase() in selectedCountryCodes)
             val matchLang = selectedLanguage == "All" || ch.language.equals(selectedLanguage, ignoreCase = true)
             val matchQuery = searchQuery.isBlank() ||
                 ch.name.contains(searchQuery, ignoreCase = true) ||
                 ch.language.contains(searchQuery, ignoreCase = true) ||
-                ch.countryName.contains(searchQuery, ignoreCase = true)
+                ch.countryName.contains(searchQuery, ignoreCase = true) ||
+                ch.countryCode.contains(searchQuery, ignoreCase = true) ||
+                (queryCountryCodes.isNotEmpty() && ch.countryCode.uppercase() in queryCountryCodes)
             val matchStatus = activeStrictStatus.matches(ch)
             matchCountry && matchLang && matchStatus && matchQuery
         }

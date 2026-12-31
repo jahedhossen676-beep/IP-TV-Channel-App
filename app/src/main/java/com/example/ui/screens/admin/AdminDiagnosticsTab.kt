@@ -34,10 +34,12 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -48,7 +50,6 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.model.CatalogMetrics
 import com.example.data.model.Channel
-import com.example.data.network.TmdbMetadataService
 import com.example.data.repository.FirestoreQuotaGuard
 import com.example.playback.PlaybackVerificationChecklist
 import com.example.ui.theme.AmberWarning
@@ -57,7 +58,6 @@ import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.EmeraldOnline
 import com.example.ui.theme.LivePulseRed
 import com.example.ui.viewmodel.AdminViewModel
-import com.example.ui.viewmodel.EntertainmentViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -81,7 +81,6 @@ data class DiagnosticItem(
 @Composable
 fun AdminDiagnosticsTab(
     adminViewModel: AdminViewModel,
-    entertainmentViewModel: EntertainmentViewModel? = null,
     onExportReport: () -> Unit = {}
 ) {
     val context = LocalContext.current
@@ -92,9 +91,11 @@ fun AdminDiagnosticsTab(
     val cloudExtraChannels by adminViewModel.cloudExtraChannels.collectAsStateWithLifecycle()
     val localStats by adminViewModel.localCatalogStats.collectAsStateWithLifecycle()
     val localBackups by adminViewModel.localBackups.collectAsStateWithLifecycle()
+    val integrityAudit by adminViewModel.databaseIntegrityAudit.collectAsStateWithLifecycle()
 
+    val firestoreDatabaseId = stringResource(com.example.R.string.firestore_database_id)
     var isRunningDiagnostics by remember { mutableStateOf(false) }
-    var diagnosticProgress by remember { mutableStateOf(0f) }
+    var diagnosticProgress by remember { mutableFloatStateOf(0f) }
     var diagnosticStageLabel by remember { mutableStateOf("Ready to run system diagnostics") }
     var diagnosticsList by remember { mutableStateOf<List<DiagnosticItem>>(emptyList()) }
 
@@ -105,24 +106,24 @@ fun AdminDiagnosticsTab(
         diagnosticStageLabel = "Initializing diagnostic test suite..."
 
         coroutineScope.launch {
+            // Trigger fresh Room SQLite integrity audit so duplicate & DB metrics reflect all rows
+            adminViewModel.runDatabaseIntegrityAudit(context)
             val allLoaded = (channels + cloudExtraChannels).distinctBy { it.id }
+            val hasRoomDb = localStats.totalChannels > 0L
             val list = mutableListOf<DiagnosticItem>()
 
             // 1. Firebase Connection
             diagnosticStageLabel = "Checking Firebase connection..."
             diagnosticProgress = 0.1f
             delay(150)
-            val firebasePass = runCatching {
-                val dbId = context.getString(com.example.R.string.firestore_database_id)
-                dbId.isNotBlank()
-            }.getOrDefault(false)
+            val firebasePass = firestoreDatabaseId.isNotBlank()
             list.add(
                 DiagnosticItem(
                     id = "firebase_conn",
                     title = "Firebase Connection Status",
                     description = "Verify Firebase initialization and database ID configuration.",
                     status = if (firebasePass) DiagnosticStatus.PASS else DiagnosticStatus.FAILED,
-                    details = if (firebasePass) "Firebase App initialized with database ID (${context.getString(com.example.R.string.firestore_database_id)})." else "Firebase database ID configuration missing."
+                    details = if (firebasePass) "Firebase App initialized with database ID ($firestoreDatabaseId)." else "Firebase database ID configuration missing."
                 )
             )
 
@@ -137,7 +138,11 @@ fun AdminDiagnosticsTab(
                     title = "Firestore Read/Write Status",
                     description = "Verify cloud database reachability and permissions.",
                     status = if (!quotaPaused) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
-                    details = if (!quotaPaused) "Firestore read/write operational (cached & live sync active)." else "Firestore paused due to daily quota guard (${FirestoreQuotaGuard.currentMessage()})."
+                    details = if (!quotaPaused) {
+                        "Firestore read/write operational (Session Reads: ${quotaStatus.sessionReadCount}, Cache Hits: ${quotaStatus.sessionCacheHitCount})."
+                    } else {
+                        "Firestore paused: ${FirestoreQuotaGuard.currentBengaliMessage()}"
+                    }
                 )
             )
 
@@ -150,21 +155,40 @@ fun AdminDiagnosticsTab(
                     title = "Firestore Quota Status",
                     description = "Monitor daily Firestore usage and quota safety.",
                     status = if (!quotaStatus.isPaused) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
-                    details = if (!quotaStatus.isPaused) "Quota normal. Safe daily usage." else "Quota tripped: ${quotaStatus.userFriendlyMessage()}"
+                    details = if (!quotaStatus.isPaused) {
+                        "Quota normal. Session Reads: ${quotaStatus.sessionReadCount} • Cache Hits: ${quotaStatus.sessionCacheHitCount}."
+                    } else {
+                        "${quotaStatus.bengaliSummaryMessage()} (Reads: ${quotaStatus.sessionReadCount}, Cache Hits: ${quotaStatus.sessionCacheHitCount})"
+                    }
                 )
             )
 
-            // 4. TMDB API Connection
-            diagnosticStageLabel = "Checking TMDB API configuration..."
+            // 4. Country & Bilingual Directory Coverage
+            diagnosticStageLabel = "Auditing bilingual country directory..."
             diagnosticProgress = 0.4f
-            val tmdbConfigured = TmdbMetadataService.isConfigured()
+            val bdCount = if (hasRoomDb) localStats.bdTotalCount else allLoaded.count { it.countryCode.equals("BD", ignoreCase = true) }
+            val inCount = if (hasRoomDb) localStats.inTotalCount else allLoaded.count { it.countryCode.equals("IN", ignoreCase = true) }
+            val pkCount = if (hasRoomDb) {
+                localStats.countryStats["PK"]?.totalCount?.toInt()
+                    ?: allLoaded.count { it.countryCode.equals("PK", ignoreCase = true) }
+            } else {
+                allLoaded.count { it.countryCode.equals("PK", ignoreCase = true) }
+            }
+            val bilingualCountries = com.example.data.seed.WorldCountriesCatalog.allCountries.count {
+                it.effectiveBengaliName().isNotBlank() && it.flagEmoji.isNotBlank()
+            }
+            val countryTotal = if (hasRoomDb) {
+                localStats.countriesWithChannelsCount
+            } else {
+                allLoaded.map { it.countryCode.uppercase() }.filter { it.isNotBlank() }.toSet().size
+            }
             list.add(
                 DiagnosticItem(
-                    id = "tmdb_api",
-                    title = "TMDB API Connection",
-                    description = "Verify TMDB API key configuration for metadata & poster pagination.",
-                    status = if (tmdbConfigured) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
-                    details = if (tmdbConfigured) "TMDB API key is configured and active." else "TMDB API key is not configured in Secrets/.env. App is running on verified bundled entertainment catalog."
+                    id = "country_directory_audit",
+                    title = "Country & Bilingual Name Coverage",
+                    description = "Verify English + বাংলা country labels, flags, and priority regional counts.",
+                    status = if (countryTotal > 0 && bilingualCountries > 0) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
+                    details = "$countryTotal active countries ($bilingualCountries bilingual EN+বাংলা with flags). ${if (hasRoomDb) "Room DB" else "Loaded"}: BD $bdCount • IN $inCount • PK $pkCount."
                 )
             )
 
@@ -184,41 +208,41 @@ fun AdminDiagnosticsTab(
                 )
             )
 
-            // 6. Live TV Catalog Loading
+            // 6. Live TV Catalog Loading (Authoritative Room SQLite totals)
             diagnosticStageLabel = "Validating Live TV Catalog..."
             diagnosticProgress = 0.6f
-            val catalogSize = maxOf(allLoaded.size.toLong(), localStats.totalChannels, serverMetrics.totalRecords)
-            val playableCount = maxOf(
-                allLoaded.count { it.isLivePlayable }.toLong(),
-                localStats.availablePlayableChannels
-            )
+            val roomTotal = localStats.totalChannels
+            val catalogSize = if (hasRoomDb) roomTotal else maxOf(allLoaded.size.toLong(), serverMetrics.totalRecords)
+            val playableCount = if (hasRoomDb) localStats.availablePlayableChannels else allLoaded.count { it.isLivePlayable }.toLong()
             val hasFull30k = catalogSize >= 30_000L
             list.add(
                 DiagnosticItem(
                     id = "live_catalog",
                     title = "Live TV Catalog Loading (30K SQLite Capacity)",
-                    description = "Verify total bundled, Room SQLite, & cloud channel records.",
+                    description = "Authoritative Room SQLite counts matched with Dashboard (separate from in-memory slice).",
                     status = when {
                         hasFull30k -> DiagnosticStatus.PASS
                         catalogSize >= 10_402L -> DiagnosticStatus.WARNING
                         catalogSize > 0L -> DiagnosticStatus.WARNING
                         else -> DiagnosticStatus.FAILED
                     },
-                    details = "Indexed Catalog: $catalogSize records ($playableCount playable, ${localStats.metadataOnlyChannels} directory-only, ${localStats.countriesWithChannelsCount} countries)."
+                    details = "Room DB Total: $catalogSize (${playableCount} playable, ${localStats.verifiedWorkingChannels} verified, ${localStats.pendingVerificationChannels} pending, ${localStats.metadataOnlyChannels} metadata-only, ${localStats.brokenUnavailableChannels} broken) • In-Memory Loaded: ${allLoaded.size}."
                 )
             )
 
-            // 7. Channel Logo Loading
+            // 7. Channel Logo Loading (Room SQLite numerator & denominator matched)
             diagnosticStageLabel = "Auditing channel logos..."
             diagnosticProgress = 0.7f
-            val httpsLogosCount = allLoaded.count { it.logoUrl.startsWith("https://") }
+            val httpsLogosCount = if (hasRoomDb) localStats.httpsLogoChannels else allLoaded.count { it.logoUrl.startsWith("https://") }.toLong()
+            val httpLogosCount = if (hasRoomDb) localStats.httpLogoChannels else allLoaded.count { it.logoUrl.startsWith("http://") }.toLong()
+            val missingLogosCount = if (hasRoomDb) localStats.missingLogoChannels else allLoaded.count { it.logoUrl.isBlank() }.toLong()
             list.add(
                 DiagnosticItem(
                     id = "logo_loading",
                     title = "Channel Logo Loading",
-                    description = "Verify secure HTTPS logo URLs for avatar rendering.",
-                    status = if (httpsLogosCount > 0) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
-                    details = "$httpsLogosCount / $catalogSize channels have secure HTTPS logo URLs."
+                    description = "Verify HTTPS/HTTP/missing logo counts across the full Room SQLite catalog.",
+                    status = if (httpsLogosCount > 0L) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
+                    details = "HTTPS: $httpsLogosCount / $catalogSize • HTTP: $httpLogosCount • Missing: $missingLogosCount."
                 )
             )
 
@@ -229,63 +253,118 @@ fun AdminDiagnosticsTab(
                 DiagnosticItem(
                     id = "player_init",
                     title = "Video Player Initialization",
-                    description = "Verify ExoPlayer 3 and Media3 codec fallback factories.",
+                    description = "Verify Media3 ExoPlayer, auto-sniff MIME fallback, MPEG-TS extractor flags & decoder fallback.",
                     status = DiagnosticStatus.PASS,
-                    details = "ExoPlayer 3 build factories, ResolvingDataSource, and DefaultRenderersFactory decoder fallback configured."
+                    details = "ExoPlayer (Media3) active with PooledOkHttpDataSource, auto-sniff MIME for extensionless/TS/FLV URLs, audio/video adaptiveness, pinch-to-zoom, and hardware decoder fallback."
                 )
             )
 
-            // 9. Movie Playback Source Availability
-            diagnosticStageLabel = "Auditing Movie playback sources..."
+            // 8b. Live IPTV Stream Health Breakdown (Authoritative Room DB + In-Memory Runtime Sample)
+            val runtimeStatuses = com.example.playback.PlaybackRuntimeState.channelRuntimeStatuses.value
+            val memStatusBuckets = allLoaded.groupingBy { ch ->
+                ch.diagnosticStatusLabel(runtimeStatuses[ch.id]?.name)
+            }.eachCount()
+            val memDashCount = allLoaded.count { it.streamUrl.contains(".mpd", ignoreCase = true) }
+            val memFlvCount = allLoaded.count { it.streamUrl.lowercase().substringBefore('?').endsWith(".flv") }
+            val memHttpCount = allLoaded.count { it.streamUrl.startsWith("http://", ignoreCase = true) }
+            val memBuffering = memStatusBuckets["Buffering"] ?: 0
+            val memUnsupported = memStatusBuckets["Unsupported Format"] ?: 0
+            val detailsText = if (hasRoomDb) {
+                "Room DB ($roomTotal): Verified Working ${localStats.verifiedWorkingChannels} • YouTube Live ${localStats.youtubeLiveChannels} • Pending ${localStats.pendingVerificationChannels} • Metadata Only ${localStats.metadataOnlyChannels} • Geo Restricted ${localStats.geoRestrictedChannels} • Auth/403 ${localStats.authRequiredChannels} • Broken/Unavailable ${localStats.brokenUnavailableChannels} • Temp/Timeout ${localStats.temporarilyUnavailableChannels}. Loaded sample (${allLoaded.size}): Buffering $memBuffering, Unsupported $memUnsupported, DASH $memDashCount, FLV $memFlvCount, HTTP $memHttpCount."
+            } else {
+                val memWorking = memStatusBuckets["Working"] ?: 0
+                val memBroken = memStatusBuckets["Broken Stream"] ?: 0
+                val memUnavail = memStatusBuckets["Unavailable"] ?: 0
+                val memNotTested = memStatusBuckets["Not Tested"] ?: 0
+                "Loaded (${allLoaded.size}): Working $memWorking • Buffering $memBuffering • Broken $memBroken • Unsupported $memUnsupported • Unavailable $memUnavail • Not Tested $memNotTested (DASH: $memDashCount, FLV: $memFlvCount, HTTP: $memHttpCount)"
+            }
+            list.add(
+                DiagnosticItem(
+                    id = "live_iptv_stream_audit",
+                    title = "Live IPTV Stream Status Breakdown (Room DB)",
+                    description = "Exact counts from Room SQLite without falsely marking untested or geo-blocked streams as Working/Broken.",
+                    status = when {
+                        memUnsupported > 0 || localStats.brokenUnavailableChannels > 0L -> DiagnosticStatus.WARNING
+                        localStats.verifiedWorkingChannels > 0L -> DiagnosticStatus.PASS
+                        else -> DiagnosticStatus.NOT_TESTED
+                    },
+                    details = detailsText
+                )
+            )
+
+            // 9. Category & Priority Hub Audit (Room DB aggregates)
+            diagnosticStageLabel = "Auditing Kids, Sports & International categories..."
             diagnosticProgress = 0.8f
-            val adminItems = entertainmentViewModel?.adminItems?.value.orEmpty()
+            val catCounts = localStats.categoryCounts
+            val kidsHubCount = if (hasRoomDb && catCounts.isNotEmpty()) {
+                (catCounts["kids tv"] ?: 0) + (catCounts["cartoon tv"] ?: 0)
+            } else {
+                allLoaded.count {
+                    it.category.equals("Kids TV", true) || it.category.equals("Cartoon TV", true)
+                }
+            }
+            val cartoonCount = if (hasRoomDb && catCounts.isNotEmpty()) (catCounts["cartoon tv"] ?: 0) else allLoaded.count { it.category.equals("Cartoon TV", true) }
+            val sportsHubCount = if (hasRoomDb && catCounts.isNotEmpty()) (catCounts["sports tv"] ?: 0) else allLoaded.count { it.category.equals("Sports TV", true) }
+            val newsHubCount = if (hasRoomDb && catCounts.isNotEmpty()) (catCounts["news tv"] ?: 0) else allLoaded.count { it.category.equals("News TV", true) }
+            val entHubCount = if (hasRoomDb && catCounts.isNotEmpty()) (catCounts["entertainment tv"] ?: 0) else allLoaded.count { it.category.equals("Entertainment TV", true) }
+            val intlHubCount = if (hasRoomDb && catCounts.isNotEmpty()) (catCounts["international tv"] ?: 0) else allLoaded.count { it.category.equals("International TV", true) }
             list.add(
                 DiagnosticItem(
-                    id = "movie_playback",
-                    title = "Movie Playback Source Availability",
-                    description = "Verify authorized direct streaming and metadata separation.",
-                    status = DiagnosticStatus.PASS,
-                    details = "${adminItems.size} curated media items loaded. Strict separation between metadata-only and direct playable streams enforced."
+                    id = "category_filter_audit",
+                    title = "IPTV Category Filter Audit",
+                    description = "Verify live channel counts for Kids (incl. Cartoon TV), Sports, News, Entertainment & International.",
+                    status = if (kidsHubCount > 0 && sportsHubCount > 0) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
+                    details = "${if (hasRoomDb && catCounts.isNotEmpty()) "Room DB" else "Loaded"}: Kids+Cartoon $kidsHubCount (Cartoon $cartoonCount) • Sports $sportsHubCount • News $newsHubCount • Entertainment $entHubCount • International $intlHubCount."
                 )
             )
 
-            // 10. Web Series Database Status
-            diagnosticStageLabel = "Verifying Web Series status..."
-            diagnosticProgress = 0.85f
-            val webSeriesCount = adminItems.count { it.contentType.equals("web_series", true) }
+            // 10. Duplicate Detection Audit (Room SQLite full-table check, read-only)
+            diagnosticStageLabel = "Checking duplicate channel IDs & stream URLs..."
+            diagnosticProgress = 0.88f
+            val audit = integrityAudit
+            val dupDetail: String
+            val dupStatus: DiagnosticStatus
+            if (audit != null && audit.totalUniqueChannels > 0L) {
+                dupStatus = if (audit.duplicateIdentityGroups == 0L && audit.duplicateStreamUrls == 0L) {
+                    DiagnosticStatus.PASS
+                } else {
+                    DiagnosticStatus.WARNING
+                }
+                dupDetail = "Room DB (${audit.totalUniqueChannels} rows): Duplicate Identity Groups: ${audit.duplicateIdentityGroups} • Duplicate Stream URLs: ${audit.duplicateStreamUrls}."
+            } else {
+                val distinctUrls = allLoaded.mapNotNull { ch ->
+                    ch.streamUrl.trim().lowercase().takeIf { it.isNotBlank() }
+                }.toSet()
+                val nonEmptyUrlCount = allLoaded.count { it.streamUrl.isNotBlank() }
+                val duplicateUrlCount = (nonEmptyUrlCount - distinctUrls.size).coerceAtLeast(0)
+                val duplicateIdCount = (allLoaded.size - allLoaded.map { it.id }.toSet().size).coerceAtLeast(0)
+                dupStatus = if (duplicateUrlCount == 0 && duplicateIdCount == 0) DiagnosticStatus.PASS else DiagnosticStatus.WARNING
+                dupDetail = "In-memory sample (${allLoaded.size} rows, full Room audit running): Duplicate IDs: $duplicateIdCount • Duplicate URLs: $duplicateUrlCount."
+            }
             list.add(
                 DiagnosticItem(
-                    id = "web_series_db",
-                    title = "Web Series Database Status",
-                    description = "Verify web_series contentType and Firestore security rules parity.",
-                    status = DiagnosticStatus.PASS,
-                    details = "web_series successfully integrated in Firestore rules, repo queries, and UI rails ($webSeriesCount active records)."
+                    id = "duplicate_detection_audit",
+                    title = "Duplicate Channel & Stream URL Audit",
+                    description = "Read-only duplicate check across Room SQLite catalog without deleting records.",
+                    status = dupStatus,
+                    details = dupDetail
                 )
             )
 
-            // 11. Watchlist Save Status
-            diagnosticStageLabel = "Checking Watchlist data layer..."
-            diagnosticProgress = 0.9f
-            list.add(
-                DiagnosticItem(
-                    id = "watchlist_save",
-                    title = "Watchlist Save Status",
-                    description = "Verify user-owned watchlist synchronization.",
-                    status = DiagnosticStatus.PASS,
-                    details = "Watchlist subcollections protected by user ownership security rules and real-time Flow observation."
-                )
-            )
-
-            // 12. Continue Watching Status
-            diagnosticStageLabel = "Checking Continue Watching progress..."
+            // 11. Offline Cache & Quota Safety
+            diagnosticStageLabel = "Checking offline cache & quota protection..."
             diagnosticProgress = 0.95f
             list.add(
                 DiagnosticItem(
-                    id = "continue_watching",
-                    title = "Continue Watching Status",
-                    description = "Verify playback progress persistence and resume position bounds.",
-                    status = DiagnosticStatus.PASS,
-                    details = "Playback progress correctly saves positionMs and durationMs with C.TIME_UNSET validation guards."
+                    id = "offline_cache_sync_audit",
+                    title = "Offline Cache & Quota Guard Status",
+                    description = "Ensure catalog stays readable offline when daily Firestore quota is reached.",
+                    status = if (localStats.totalChannels > 0L) DiagnosticStatus.PASS else DiagnosticStatus.WARNING,
+                    details = if (quotaStatus.isPaused) {
+                        "Cloud sync paused safely until ${quotaStatus.nextRetryFormattedDhaka()}. Offline cache active (${localStats.totalChannels} channels)."
+                    } else {
+                        "Cloud sync allowed with quota guard active. Offline cache ready (${localStats.totalChannels} channels)."
+                    }
                 )
             )
 
@@ -310,6 +389,26 @@ fun AdminDiagnosticsTab(
 
     LaunchedEffect(Unit) {
         runDiagnostics()
+    }
+
+    LaunchedEffect(integrityAudit) {
+        val audit = integrityAudit ?: return@LaunchedEffect
+        if (audit.totalUniqueChannels <= 0L || diagnosticsList.isEmpty()) return@LaunchedEffect
+        val dupStatus = if (audit.duplicateIdentityGroups == 0L && audit.duplicateStreamUrls == 0L) {
+            DiagnosticStatus.PASS
+        } else {
+            DiagnosticStatus.WARNING
+        }
+        diagnosticsList = diagnosticsList.map { item ->
+            if (item.id == "duplicate_detection_audit") {
+                item.copy(
+                    status = dupStatus,
+                    details = "Room DB (${audit.totalUniqueChannels} rows): Duplicate Identity Groups: ${audit.duplicateIdentityGroups} • Duplicate Stream URLs: ${audit.duplicateStreamUrls}."
+                )
+            } else {
+                item
+            }
+        }
     }
 
     val passCount = diagnosticsList.count { it.status == DiagnosticStatus.PASS }
@@ -345,7 +444,7 @@ fun AdminDiagnosticsTab(
                                 fontWeight = FontWeight.Bold
                             )
                             Text(
-                                text = "Real-time verification of 13 core subsystems, Firebase, Players & Database.",
+                                text = "Real-time verification of 12 IPTV subsystems, Firebase, Players & Database.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -375,58 +474,67 @@ fun AdminDiagnosticsTab(
                             color = ElectricBlueBright
                         )
                     } else {
-                        Row(
-                            horizontalArrangement = Arrangement.spacedBy(12.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = EmeraldOnline.copy(alpha = 0.15f)
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = "PASS: $passCount",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = EmeraldOnline,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                )
-                            }
-                            if (warningCount > 0) {
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
-                                    color = AmberWarning.copy(alpha = 0.15f)
+                                    color = EmeraldOnline.copy(alpha = 0.15f)
                                 ) {
                                     Text(
-                                        text = "WARNING: $warningCount",
+                                        text = "PASS: $passCount",
                                         style = MaterialTheme.typography.labelMedium,
-                                        color = AmberWarning,
+                                        color = EmeraldOnline,
                                         fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                     )
                                 }
-                            }
-                            if (failCount > 0) {
-                                Surface(
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = LivePulseRed.copy(alpha = 0.15f)
-                                ) {
-                                    Text(
-                                        text = "FAILED: $failCount",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = LivePulseRed,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                    )
+                                if (warningCount > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = AmberWarning.copy(alpha = 0.15f)
+                                    ) {
+                                        Text(
+                                            text = "WARN: $warningCount",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = AmberWarning,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
+                                }
+                                if (failCount > 0) {
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = LivePulseRed.copy(alpha = 0.15f)
+                                    ) {
+                                        Text(
+                                            text = "FAIL: $failCount",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = LivePulseRed,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        )
+                                    }
                                 }
                             }
-                            Spacer(modifier = Modifier.weight(1f))
                             OutlinedButton(
                                 onClick = onExportReport,
-                                modifier = Modifier.testTag("admin_export_diagnostic_report_btn")
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("admin_export_diagnostic_report_btn")
                             ) {
                                 Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(modifier = Modifier.size(6.dp))
-                                Text("Export Report")
+                                Text("Export Diagnostic Report", maxLines = 1)
                             }
                         }
                     }

@@ -275,15 +275,20 @@ object IptvOrgLiveApi {
 
     /**
      * Returns all ranked live mirror streams for [channel] from the official iptv-org API,
-     * matching by normalized channel ID first and falling back to normalized channel title.
+     * matching by normalized channel ID first and falling back to normalized channel title
+     * only when the candidate's country suffix matches [channel.countryCode] (or has no country tag).
      */
     fun resolveMirrorsForChannel(channel: Channel): List<IptvOrgStreamEntry> {
         val current = snapshot ?: return emptyList()
         val idKey = normalizeChannelIdKey(channel.id)
         val byId = if (idKey.isNotEmpty()) current.byChannelId[idKey].orEmpty() else emptyList()
         val titleKey = normalizeTitleKey(channel.name)
+        val targetCountry = channel.countryCode.trim().lowercase()
         val byTitle = if (byId.isEmpty() && titleKey.length >= 4) {
-            current.byTitleKey[titleKey].orEmpty()
+            current.byTitleKey[titleKey].orEmpty().filter { entry ->
+                val entryCountry = extractCountrySuffix(entry.channelId)
+                entryCountry.isEmpty() || targetCountry.isEmpty() || entryCountry == targetCountry
+            }
         } else {
             emptyList()
         }
@@ -303,46 +308,70 @@ object IptvOrgLiveApi {
     }
 
     /**
+     * Matches child HLS segment/variant URLs against a registered playlist URL on the same host
+     * and clean directory path prefix (ignoring query strings and fragments containing '/').
+     */
+    fun isSameStreamPrefix(registeredUrl: String, targetUrl: String): Boolean {
+        val regHost = safeHost(registeredUrl)
+        val targetHost = safeHost(targetUrl)
+        if (regHost.isEmpty() || targetHost.isEmpty() || regHost != targetHost) return false
+        val cleanRegPath = registeredUrl.substringBefore('?').substringBefore('#')
+        val cleanTargetPath = targetUrl.substringBefore('?').substringBefore('#')
+        val basePrefix = cleanRegPath.substringBeforeLast('/')
+        return basePrefix.length > 12 && cleanTargetPath.startsWith(basePrefix)
+    }
+
+    private fun extractCountrySuffix(channelId: String): String {
+        val clean = channelId.trim().lowercase()
+        val afterDot = clean.substringAfterLast('.', "")
+        if (afterDot.length in 2..3 && afterDot.all { it in 'a'..'z' }) return afterDot
+        val afterUnderscore = clean.substringAfterLast('_', "")
+        return if (clean.startsWith("iptv_") && afterUnderscore.length in 2..3 && afterUnderscore.all { it in 'a'..'z' }) {
+            afterUnderscore
+        } else {
+            ""
+        }
+    }
+
+    private fun sanitizeHeaderMap(raw: Map<String, String>): Map<String, String> {
+        val out = linkedMapOf<String, String>()
+        raw.forEach { (k, v) ->
+            val cleanKey = k.trim()
+            val cleanVal = v.replace("\r", "").replace("\n", "").trim()
+            if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                out[cleanKey] = cleanVal
+            }
+        }
+        return out
+    }
+
+    /**
      * Resolves required `Referer` and/or `User-Agent` HTTP headers for [uriString],
      * matching exact URLs first and then HLS child segment requests under the same
-     * host + directory prefix.
+     * host + clean directory prefix.
      */
     fun headersForUri(uriString: String): Map<String, String> {
         val clean = uriString.trim()
         if (!BulkCatalogParser.isSafeHttpUrl(clean)) return emptyMap()
 
         val inlineExact = inlineHeadersByUrl[clean]
-        if (!inlineExact.isNullOrEmpty()) return inlineExact
+        if (!inlineExact.isNullOrEmpty()) return sanitizeHeaderMap(inlineExact)
 
         val current = snapshot
         if (current != null) {
             val exact = current.headersByUrl[clean]
-            if (!exact.isNullOrEmpty()) return exact
+            if (!exact.isNullOrEmpty()) return sanitizeHeaderMap(exact)
 
-            val targetHost = safeHost(clean)
-            if (targetHost.isNotEmpty()) {
-                val match = current.headersByUrl.entries.firstOrNull { (registeredUrl, _) ->
-                    val regHost = safeHost(registeredUrl)
-                    val basePrefix = registeredUrl.substringBeforeLast('/')
-                    regHost == targetHost &&
-                        basePrefix.length > 12 &&
-                        clean.startsWith(basePrefix)
-                }
-                if (match != null) return match.value
+            val match = current.headersByUrl.entries.firstOrNull { (registeredUrl, _) ->
+                isSameStreamPrefix(registeredUrl, clean)
             }
+            if (match != null) return sanitizeHeaderMap(match.value)
         }
 
-        val targetHost = safeHost(clean)
-        if (targetHost.isNotEmpty()) {
-            val inlinePrefix = inlineHeadersByUrl.entries.firstOrNull { (registeredUrl, _) ->
-                val regHost = safeHost(registeredUrl)
-                val basePrefix = registeredUrl.substringBeforeLast('/')
-                regHost == targetHost &&
-                    basePrefix.length > 12 &&
-                    clean.startsWith(basePrefix)
-            }
-            if (inlinePrefix != null) return inlinePrefix.value
+        val inlinePrefix = inlineHeadersByUrl.entries.firstOrNull { (registeredUrl, _) ->
+            isSameStreamPrefix(registeredUrl, clean)
         }
+        if (inlinePrefix != null) return sanitizeHeaderMap(inlinePrefix.value)
 
         return emptyMap()
     }

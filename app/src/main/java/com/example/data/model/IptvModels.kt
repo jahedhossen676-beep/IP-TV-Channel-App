@@ -131,6 +131,7 @@ data class Channel(
 
     val isRegionRestricted: Boolean
         get() = healthStatus.equals("region_restricted", ignoreCase = true) ||
+            healthStatus.equals("geo_restricted", ignoreCase = true) ||
             healthError.contains("451", ignoreCase = true) ||
             healthError.contains("geo", ignoreCase = true)
 
@@ -183,10 +184,49 @@ data class Channel(
         else -> "Unverified"
     }
 
+    /**
+     * Honest 6-state Admin Diagnostics label:
+     * Working, Buffering, Broken Stream, Unsupported Format, Unavailable, Not Tested.
+     * Never reports an untested stream as Working.
+     */
+    fun diagnosticStatusLabel(runtimeStatusName: String? = null): String {
+        val rt = runtimeStatusName?.trim()?.uppercase().orEmpty()
+        val urlLower = streamUrl.trim().lowercase().substringBefore('?')
+        val errLower = healthError.lowercase()
+        val isUnsupported = healthStatus.equals("unsupported_format", ignoreCase = true) ||
+            urlLower.endsWith(".flv") ||
+            streamFormat.equals("FLV", ignoreCase = true) ||
+            errLower.contains("unsupported") ||
+            errLower.contains("decoder") ||
+            errLower.contains("malformed")
+        return when {
+            rt == "BUFFERING" -> "Buffering"
+            rt == "PLAYING" -> "Working"
+            status == ChannelStatus.DISABLED.value -> "Disabled"
+            isUnsupported -> "Unsupported Format"
+            isHttp404 || isInvalidUrl -> "Broken Stream"
+            isRegionRestricted || isAuthRequired || isHttp403 || isPaid || isOffline || isTempUnavailable -> "Unavailable"
+            isLivePlayable && (streamVerified || healthStatus.equals("healthy", ignoreCase = true)) -> "Working"
+            else -> "Not Tested"
+        }
+    }
+
+    fun diagnosticStatusReason(): String {
+        val urlLower = streamUrl.trim().lowercase().substringBefore('?')
+        return when {
+            healthError.isNotBlank() -> healthError
+            urlLower.endsWith(".flv") -> "Unsupported Format (FLV container)"
+            isDirectoryOnly -> "Metadata only (no stream URL)"
+            isLivePlayable && (streamVerified || healthStatus.equals("healthy", ignoreCase = true)) -> "Verified live stream"
+            isLivePlayable -> "Awaiting device playback test"
+            else -> "Not Tested"
+        }
+    }
+
     fun advancedStatusLabel(): String = when {
         isLivePlayable && isYouTubeEmbed -> "OFFICIAL YOUTUBE LIVE"
-        isLivePlayable && streamVerified -> "VERIFIED WORKING"
         isRegionRestricted -> "GEO RESTRICTED"
+        isLivePlayable && streamVerified -> "VERIFIED WORKING"
         isPaid -> "AUTHORIZATION REQUIRED"
         isAuthRequired || isHttp403 -> "AUTHORIZATION REQUIRED"
         isOffline -> "VOD / OFFLINE"
@@ -202,6 +242,9 @@ data class Channel(
 
     val isPendingVerification: Boolean
         get() = advancedStatusLabel() == "PENDING VERIFICATION"
+
+    fun bilingualCountryName(): String =
+        com.example.data.seed.WorldCountriesCatalog.bilingualDisplayName(countryCode, countryName)
 }
 
 data class CatalogMetrics(
@@ -327,8 +370,25 @@ data class Country(
     val status: String = "active",
     val displayOrder: Long = 0L,
     val createdAt: Timestamp? = null,
-    val updatedAt: Timestamp? = null
-)
+    val updatedAt: Timestamp? = null,
+    val bengaliName: String = ""
+) {
+    fun effectiveBengaliName(): String =
+        bengaliName.trim().ifBlank {
+            com.example.data.seed.WorldCountriesCatalog.bengaliNameFor(code)
+        }
+
+    fun bilingualDisplayName(): String {
+        val bn = effectiveBengaliName()
+        val en = name.trim()
+        return when {
+            bn.isNotBlank() && en.isNotBlank() && !bn.equals(en, ignoreCase = true) -> "$en ($bn)"
+            en.isNotBlank() -> en
+            bn.isNotBlank() -> bn
+            else -> code
+        }
+    }
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -488,96 +548,6 @@ fun WatchHistoryEntry.toChannel(): Channel = Channel(
     youtubeChannelId = youtubeChannelId,
     youtubeVideoId = youtubeVideoId,
     status = "active"
-)
-
-enum class EntertainmentContentType(val value: String, val label: String) {
-    LIVE_TV("live_tv", "Live TV"),
-    MOVIE("movie", "Movie"),
-    SERIES("series", "TV Series"),
-    WEB_SERIES("web_series", "Web Series"),
-    CARTOON("cartoon", "Cartoon & Animation"),
-    ANIME("anime", "Anime");
-
-    companion object {
-        fun fromRaw(raw: String?): EntertainmentContentType {
-            val clean = raw?.trim()?.lowercase().orEmpty()
-            return when {
-                clean == "web_series" || clean == "webseries" -> WEB_SERIES
-                clean == "series" || clean == "tv_series" || clean == "tv" -> SERIES
-                clean == "cartoon" || clean == "cartoons" || clean == "animation" -> CARTOON
-                clean == "anime" -> ANIME
-                clean == "live_tv" || clean == "livetv" -> LIVE_TV
-                else -> entries.firstOrNull { it.value.equals(clean, ignoreCase = true) } ?: MOVIE
-            }
-        }
-    }
-}
-
-@Keep
-@IgnoreExtraProperties
-data class EntertainmentMediaItem(
-    @DocumentId val id: String = "",
-    val contentId: String = "",
-    val originalTitle: String = "",
-    val displayTitle: String = "",
-    val titleLower: String = "",
-    val contentType: String = EntertainmentContentType.MOVIE.value,
-    val mediaForm: String = "standalone", // "standalone" | "episodic"
-    val subCategory: String = "",
-    val country: String = "",
-    val language: String = "",
-    val releaseYear: Int = 0,
-    val genre: String = "",
-    val durationMinutes: Int = 0,
-    val posterUrl: String = "",
-    val backdropUrl: String = "",
-    val description: String = "",
-    val cast: List<String> = emptyList(),
-    val director: String = "",
-    val rating: Double = 0.0,
-    val trailerUrl: String = "",
-    val availableAudioTracks: List<String> = emptyList(),
-    val availableSubtitles: List<String> = emptyList(),
-    val availableResolutions: List<String> = emptyList(),
-    val providerId: String = "public_open_catalog",
-    val downloadAllowed: Boolean = true,
-    val drmProtected: Boolean = false,
-    val drmScheme: String = "",
-    val seasonsCount: Int = 0,
-    val episodesCount: Int = 0,
-    val availabilityStatus: String = "source_missing", // "available" | "source_missing" | "temporarily_unavailable" | "not_yet_verified"
-    val reviewStatus: String = "needs_review", // "approved" | "needs_review" | "draft" | "archived"
-    val archived: Boolean = false,
-    val duplicateKey: String = "",
-    val authorizedPlaybackSource: String = "",
-    val backupPlaybackSources: List<String> = emptyList(),
-    val tmdbId: Long = 0L,
-    val metadataSource: String = "admin_curated",
-    val featured: Boolean = false,
-    val popular: Boolean = false,
-    val trending: Boolean = false,
-    val viewCount: Long = 0L,
-    val createdAt: Timestamp? = null,
-    val updatedAt: Timestamp? = null
-)
-
-@Keep
-@IgnoreExtraProperties
-data class MediaEpisode(
-    @DocumentId val id: String = "",
-    val seriesContentId: String = "",
-    val seasonId: String = "",
-    val seasonNumber: Int = 1,
-    val episodeNumber: Int = 1,
-    val episodeTitle: String = "",
-    val thumbnailUrl: String = "",
-    val durationMinutes: Int = 0,
-    val description: String = "",
-    val playbackUrl: String = "",
-    val backupPlaybackSources: List<String> = emptyList(),
-    val availabilityStatus: String = "source_missing",
-    val createdAt: Timestamp? = null,
-    val updatedAt: Timestamp? = null
 )
 
 @Keep

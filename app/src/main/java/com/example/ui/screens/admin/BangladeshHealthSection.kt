@@ -115,17 +115,21 @@ fun BangladeshHealthSummaryCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    text = "🇧🇩 Bangladesh Channel Health",
+                    text = "🇧🇩 BD • বাংলাদেশ Channel Health",
                     style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
                 Text(
                     text = "Last: ${formatCheckTimestamp(lastCheckedMs)}",
                     style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1
                 )
             }
 
@@ -186,7 +190,10 @@ fun BangladeshHealthSummaryCard(
                         Text(
                             text = "HTTP 429 Cooldown active for $cooldownHostsCount host(s)",
                             style = MaterialTheme.typography.labelMedium,
-                            color = AmberWarning
+                            color = AmberWarning,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
                         )
                         TextButton(onClick = onClearCooldowns) {
                             Text("Clear", color = AmberWarning)
@@ -221,7 +228,7 @@ fun BangladeshHealthSummaryCard(
             ) {
                 Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.size(6.dp))
-                Text("Discover Official BD Sources", maxLines = 1)
+                Text("Discover Official BD Sources", maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
 
             Row(
@@ -238,7 +245,7 @@ fun BangladeshHealthSummaryCard(
                 ) {
                     Icon(Icons.Filled.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("Recheck BD", maxLines = 1)
+                    Text("Recheck BD", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 OutlinedButton(
                     onClick = onOpenReport,
@@ -248,7 +255,7 @@ fun BangladeshHealthSummaryCard(
                 ) {
                     Icon(Icons.Filled.Assessment, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(modifier = Modifier.size(6.dp))
-                    Text("BD Report", maxLines = 1)
+                    Text("BD Report", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
             if (onExportReport != null) {
@@ -258,7 +265,7 @@ fun BangladeshHealthSummaryCard(
                         .fillMaxWidth()
                         .testTag("admin_bd_export_report_button")
                 ) {
-                    Text("Export Full BD & Device QA Report", maxLines = 1)
+                    Text("Export Full BD & Device QA Report", maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }

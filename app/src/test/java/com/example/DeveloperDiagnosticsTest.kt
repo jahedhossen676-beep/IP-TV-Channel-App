@@ -69,10 +69,6 @@ class DeveloperDiagnosticsTest {
             cachedStreamCount = 18_735,
             fromCache = false
         )
-        DeveloperDiagnosticsState.updateTmdbStatus(
-            configured = true,
-            status = "Reachable (HTTP 200)"
-        )
         DeveloperDiagnosticsState.updateNetworkStatus("Wi-Fi (Validated)")
         DeveloperDiagnosticsState.updatePlayerTelemetry(
             playerState = "PLAYING",
@@ -100,7 +96,6 @@ class DeveloperDiagnosticsTest {
         assertTrue(report.contains("Bundled channel records: 10402"))
         assertTrue(report.contains("Active mirror: 2 / 4"))
         assertTrue(report.contains("HTTP 429"))
-        assertTrue(report.contains("key hidden"))
         assertFalse(report.contains("TOPSECRET"))
         assertFalse(report.contains("DO_NOT_SHOW"))
     }

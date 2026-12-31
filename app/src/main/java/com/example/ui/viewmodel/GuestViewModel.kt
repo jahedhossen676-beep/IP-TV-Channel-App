@@ -23,7 +23,9 @@ import com.example.playback.DeviceMemoryTier
 import com.example.playback.MemoryBudgetConfig
 import com.example.playback.PlaybackRuntimeState
 import com.example.playback.VideoQualityPreference
+import com.example.settings.AppUserSettings
 import com.example.ui.strings.AppLanguage
+import com.example.update.AppUpdateNotifier
 import com.google.firebase.Timestamp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -53,18 +55,20 @@ class GuestViewModel(
     private val fullCatalogLoader: (suspend () -> List<Channel>)? = null
 ) : ViewModel() {
 
-    private val _directCatalogStats = MutableStateFlow<LocalCatalogStats?>(
-        LocalCatalogStats(
-            totalChannels = 30_351L,
-            availablePlayableChannels = 10_429L,
-            isSeeded = true
-        )
-    )
+    private val initialDaoCachedStats: LocalCatalogStats? = localCatalogRepository?.cachedStatsSnapshot()
+
+    private val _directCatalogStats = MutableStateFlow<LocalCatalogStats?>(initialDaoCachedStats)
 
     private val _isCatalogSeeding = MutableStateFlow(false)
     val isCatalogSeeding: StateFlow<Boolean> = _isCatalogSeeding.asStateFlow()
 
-    private val _cachedCatalogCounts = MutableStateFlow(30_351L to 10_429L)
+    private val _cachedCatalogCounts = MutableStateFlow(
+        if (initialDaoCachedStats?.isSeeded == true) {
+            initialDaoCachedStats.totalChannels to initialDaoCachedStats.availablePlayableChannels
+        } else {
+            0L to 0L
+        }
+    )
     val cachedCatalogCounts: StateFlow<Pair<Long, Long>> = _cachedCatalogCounts.asStateFlow()
 
     val localCatalogStats: StateFlow<LocalCatalogStats> =
@@ -79,7 +83,7 @@ class GuestViewModel(
                 directStats?.isSeeded == true -> directStats
                 else -> flowStats
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, LocalCatalogStats())
+        }.stateIn(viewModelScope, SharingStarted.Eagerly, initialDaoCachedStats ?: LocalCatalogStats())
 
     private val _rawChannelsState = MutableStateFlow<UiState<List<Channel>>>(
         UiState.Success(sortChannels(CatalogSeeder.starterAllDirectoryChannels))
@@ -163,6 +167,9 @@ class GuestViewModel(
     val preferredQuality: StateFlow<VideoQualityPreference> = preferences.preferredQualityFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), VideoQualityPreference.AUTO)
 
+    val userSettings: StateFlow<AppUserSettings> = preferences.userSettingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), AppUserSettings())
+
     val lastTopLevelRoute: StateFlow<String> = preferences.lastTopLevelRouteFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), "home")
 
@@ -186,7 +193,7 @@ class GuestViewModel(
         if (localRepo != null) {
             withContext(Dispatchers.IO) {
                 val cachedPair = runCatching { preferences.cachedCatalogCountsFlow.first() }.getOrDefault(0L to 0L)
-                if (cachedPair.first > 0L) {
+                if (cachedPair.first > 0L && _cachedCatalogCounts.value.first == 0L) {
                     _cachedCatalogCounts.value = cachedPair
                 }
                 val initialStats = runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
@@ -202,18 +209,18 @@ class GuestViewModel(
                     _rawChannelsState.value = UiState.Success(merged)
                     explorerController.notifyBaselineUpdated()
                 }
-                if (fullCatalogLoader != null &&
-                    ((initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD || quickSlice.size < 1_000)
-                ) {
+                val needsInitialSeed = (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD
+                if (fullCatalogLoader != null && (needsInitialSeed || quickSlice.size < 1_000)) {
                     val fullPreload = runCatching { fullCatalogLoader.invoke() }.getOrDefault(emptyList())
                     if (fullPreload.isNotEmpty()) {
                         val preStats = BundledCatalogAssetLoader.computeStatsFromList(fullPreload)
+                        val startupSlice = BundledCatalogAssetLoader.buildPriorityStartupSlice(fullPreload, STARTUP_SLICE_LIMIT)
                         _directCatalogStats.value = preStats
                         _cachedCatalogCounts.value = preStats.totalChannels to preStats.availablePlayableChannels
                         val current = (_rawChannelsState.value as? UiState.Success)?.data
                             ?: CatalogSeeder.starterAllDirectoryChannels
                         _rawChannelsState.value = UiState.Success(
-                            sortChannels(BundledCatalogAssetLoader.mergePreferringExisting(current, fullPreload))
+                            sortChannels(BundledCatalogAssetLoader.mergePreferringExisting(current, startupSlice))
                         )
                         explorerController.notifyBaselineUpdated()
                         runCatching {
@@ -221,8 +228,10 @@ class GuestViewModel(
                         }
                     }
                 }
-                if (seedRunner != null && (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD) {
+                var didSeedThisSession = false
+                if (seedRunner != null && needsInitialSeed) {
                     _isCatalogSeeding.value = true
+                    didSeedThisSession = true
                     try {
                         runCatching { seedRunner() }
                             .onFailure { Log.w("GuestViewModel", "Room seed warning", it) }
@@ -237,12 +246,18 @@ class GuestViewModel(
                         _rawChannelsState.value = UiState.Success(merged)
                     }
                 }
-                val finalStats = runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
+                val finalStats = if (didSeedThisSession) {
+                    runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
+                } else {
+                    initialStats
+                }
                 if (finalStats != null && finalStats.isSeeded) {
                     _directCatalogStats.value = finalStats
                     _cachedCatalogCounts.value = finalStats.totalChannels to finalStats.availablePlayableChannels
-                    runCatching {
-                        preferences.saveCachedCatalogCounts(finalStats.totalChannels, finalStats.availablePlayableChannels)
+                    if (finalStats.totalChannels != cachedPair.first || finalStats.availablePlayableChannels != cachedPair.second) {
+                        runCatching {
+                            preferences.saveCachedCatalogCounts(finalStats.totalChannels, finalStats.availablePlayableChannels)
+                        }
                     }
                 }
                 explorerController.notifyBaselineUpdated()
@@ -323,6 +338,11 @@ class GuestViewModel(
                 return@launch
             }
 
+            // Once the full 30K+ Room catalog is already seeded, skip heavy cold-start remote
+            // fetches so counts never jump or re-load on every app open (manual sync stays available).
+            if (isColdStart && localCatalogStats.value.totalChannels >= FULL_CATALOG_SEED_THRESHOLD) {
+                return@launch
+            }
             // Incremental cooldown: only skip cold-start remote fetch if we ALREADY hold remote channels in memory
             // (previously, saving lastAutoSyncTimeMs from Firestore prevented Guest mode from ever fetching more than ~728 live channels).
             val currentLoadedSize = (_rawChannelsState.value as? UiState.Success)?.data?.size ?: 0
@@ -534,6 +554,28 @@ class GuestViewModel(
 
     fun setPreferredQuality(quality: VideoQualityPreference) {
         viewModelScope.launch { preferences.setPreferredQuality(quality) }
+    }
+
+    fun updateUserSettings(updated: AppUserSettings) {
+        AppUpdateNotifier.updateNotificationPrefs(updated)
+        viewModelScope.launch { preferences.saveUserSettings(updated) }
+    }
+
+    fun resetAppearanceSettings() {
+        viewModelScope.launch {
+            preferences.resetAppearanceOnly()
+            _statusMessage.value = "Appearance theme reset to defaults"
+        }
+    }
+
+    fun resetAllSafePreferences() {
+        PlaybackRuntimeState.backgroundPlayEnabled = true
+        PlaybackRuntimeState.notifyPipParamsChanged()
+        AppUpdateNotifier.updateNotificationPrefs(AppUserSettings())
+        viewModelScope.launch {
+            preferences.resetAllSafePreferences()
+            _statusMessage.value = "Settings reset to defaults (favorites, history & channels preserved)"
+        }
     }
 
     fun setLastTopLevelRoute(route: String) {

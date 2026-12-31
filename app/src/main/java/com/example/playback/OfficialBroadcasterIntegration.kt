@@ -170,15 +170,8 @@ object OfficialBroadcasterIntegration {
         val matched = when {
             !exact.isNullOrEmpty() -> exact
             else -> {
-                // Match HLS child segment/variant requests under the same host + directory prefix
-                val targetHost = runCatching { java.net.URI(clean).host?.lowercase().orEmpty() }.getOrDefault("")
                 val matchingParent = activeOverrides.entries.firstOrNull { (registeredUrl, _) ->
-                    val regHost = runCatching { java.net.URI(registeredUrl).host?.lowercase().orEmpty() }.getOrDefault("")
-                    val basePrefix = registeredUrl.substringBeforeLast('/')
-                    targetHost.isNotEmpty() &&
-                        regHost == targetHost &&
-                        basePrefix.length > 12 &&
-                        clean.startsWith(basePrefix)
+                    com.example.data.network.IptvOrgLiveApi.isSameStreamPrefix(registeredUrl, clean)
                 }
                 matchingParent?.value?.buildRequestHeaders().orEmpty()
                     .ifEmpty { com.example.data.network.IptvOrgLiveApi.headersForUri(clean) }

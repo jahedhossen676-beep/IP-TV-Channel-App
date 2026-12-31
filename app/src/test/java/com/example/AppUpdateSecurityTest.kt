@@ -164,4 +164,45 @@ class AppUpdateSecurityTest {
         assertFalse(AppUpdatePolicy.verifySha256Digest("", lower))
         assertFalse(AppUpdatePolicy.verifySha256Digest("z".repeat(64), lower))
     }
+
+    @Test
+    fun `shouldClearStaleSha256 clears old hash when version or url changes`() {
+        val oldHash = "062c66fc8751659b5bda058df178bfc2d75f08cce584761869a3d9741bbc971d"
+        val newHash = "1111111111111111111111111111111111111111111111111111111111111111"
+        val prev = AppUpdateInfo(
+            latestVersionCode = 2,
+            latestVersionName = "1.1",
+            updateUrl = "https://github.com/jahed/iptv-channel/releases/download/v1.1/app-debug.apk",
+            sha256 = oldHash
+        )
+
+        // Same release keeps hash
+        assertFalse(AppUpdatePolicy.shouldClearStaleSha256(prev, 2, "1.1", prev.updateUrl, oldHash))
+        // Version code bump clears stale hash
+        assertTrue(AppUpdatePolicy.shouldClearStaleSha256(prev, 3, "1.1", prev.updateUrl, oldHash))
+        // Version name change clears stale hash
+        assertTrue(AppUpdatePolicy.shouldClearStaleSha256(prev, 2, "1.2", prev.updateUrl, oldHash))
+        // URL change clears stale hash (case-insensitive hash compare)
+        assertTrue(AppUpdatePolicy.shouldClearStaleSha256(prev, 2, "1.1", baseGitHubAssetUrl, oldHash.uppercase()))
+        // Newly typed hash is preserved
+        assertFalse(AppUpdatePolicy.shouldClearStaleSha256(prev, 3, "1.2", baseGitHubAssetUrl, newHash))
+        // Blank hash needs no clearing
+        assertFalse(AppUpdatePolicy.shouldClearStaleSha256(prev, 3, "1.2", baseGitHubAssetUrl, ""))
+    }
+
+    @Test
+    fun `resolveOneTapApkSha256 never reuses old hash on bumped version or changed url`() {
+        val oldHash = "062c66fc8751659b5bda058df178bfc2d75f08cce584761869a3d9741bbc971d"
+        val prev = AppUpdateInfo(
+            latestVersionCode = 2,
+            latestVersionName = "1.1",
+            updateUrl = "https://github.com/jahed/iptv-channel/releases/download/v1.1/app-debug.apk",
+            sha256 = oldHash
+        )
+
+        assertEquals("", AppUpdatePolicy.resolveOneTapApkSha256(prev, oldHash, 3, prev.updateUrl))
+        assertEquals("", AppUpdatePolicy.resolveOneTapApkSha256(prev, oldHash, 2, baseGitHubAssetUrl))
+        assertEquals("", AppUpdatePolicy.resolveOneTapApkSha256(null, oldHash, 3, baseGitHubAssetUrl))
+        assertEquals(oldHash, AppUpdatePolicy.resolveOneTapApkSha256(prev, "", 2, prev.updateUrl))
+    }
 }

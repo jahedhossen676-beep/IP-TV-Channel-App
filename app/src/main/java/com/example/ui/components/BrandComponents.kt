@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -301,13 +302,27 @@ fun ChannelCard(
     val diagnosticResult = diagnosticResults[channel.id]
     val displayStatus = MultiSourcePlaybackManager.resolveDisplayStatus(channel, observedStatus)
     val flag = channel.countryFlag.ifBlank { WorldCountriesCatalog.isoToFlagEmoji(channel.countryCode) }
+    val userSettings = com.example.ui.theme.LocalAppUserSettings.current
+    val cardShape = RoundedCornerShape(userSettings.cardCornerRadiusDp.dp)
+    val contentPad = when {
+        userSettings.largeTouchTarget -> 14.dp
+        userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.COMPACT -> 9.dp
+        else -> 12.dp
+    }
+    val logoDp = if (userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.COMPACT &&
+        userSettings.channelLogoSize == com.example.settings.LogoSizeOption.MEDIUM
+    ) 44.dp else userSettings.channelLogoSize.sizeDp.dp
 
     Card(
         modifier = modifier
             .fillMaxWidth()
+            .let { if (userSettings.largeTouchTarget) it.heightIn(min = 76.dp) else it }
             .testTag("channel_card_${channel.id}")
             .clickable { onPlay(channel) },
-        shape = MaterialTheme.shapes.medium,
+        shape = cardShape,
+        elevation = CardDefaults.cardElevation(
+            defaultElevation = if (userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.ELEVATED) 3.dp else 0.dp
+        ),
         colors = CardDefaults.cardColors(
             containerColor = if (playable) {
                 MaterialTheme.colorScheme.surfaceContainer
@@ -316,12 +331,20 @@ fun ChannelCard(
             }
         ),
         border = BorderStroke(
-            1.dp,
-            if (playable) MaterialTheme.colorScheme.outline.copy(alpha = 0.65f)
-            else MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            width = when (userSettings.channelCardStyle) {
+                com.example.settings.ChannelCardStyle.OUTLINED -> 1.5.dp
+                com.example.settings.ChannelCardStyle.COMPACT -> 0.75.dp
+                else -> 1.dp
+            },
+            color = when {
+                userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.OUTLINED ->
+                    MaterialTheme.colorScheme.outline.copy(alpha = 0.85f)
+                playable -> MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+                else -> MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+            }
         )
     ) {
-        Column(modifier = Modifier.padding(12.dp)) {
+        Column(modifier = Modifier.padding(contentPad)) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -329,7 +352,7 @@ fun ChannelCard(
                 ChannelLogoAvatar(
                     logoUrl = channel.logoUrl,
                     channelName = channel.name,
-                    size = 54.dp
+                    size = logoDp
                 )
                 Column(modifier = Modifier.weight(1f)) {
                     Row(
@@ -450,18 +473,25 @@ fun ChannelCard(
                         }
                     }
                     Spacer(modifier = Modifier.height(6.dp))
+                    val nameBaseStyle = MaterialTheme.typography.titleMedium
                     Text(
                         text = channel.name,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = nameBaseStyle.copy(fontSize = nameBaseStyle.fontSize * userSettings.channelNameTextSize.scale),
                         color = MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "$flag ${channel.countryName} • ${channel.category} • ${channel.language}",
+                        text = buildString {
+                            append("$flag ")
+                            if (channel.countryCode.isNotBlank()) append("${channel.countryCode.uppercase()} • ")
+                            append(channel.bilingualCountryName())
+                            if (channel.category.isNotBlank()) append(" • ${channel.category}")
+                            if (channel.language.isNotBlank()) append(" • ${channel.language}")
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
                     if (!playable) {
@@ -507,16 +537,23 @@ fun CompactChannelTile(
     modifier: Modifier = Modifier
 ) {
     val playable = channel.isLivePlayable
+    val userSettings = com.example.ui.theme.LocalAppUserSettings.current
     Card(
         modifier = modifier
             .width(172.dp)
             .testTag("compact_channel_${channel.id}")
             .let { if (playable) it.clickable { onPlay(channel) } else it },
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(userSettings.cardCornerRadiusDp.dp),
+        elevation = CardDefaults.cardElevation(
+            defaultElevation = if (userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.ELEVATED) 2.dp else 0.dp
+        ),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+        border = BorderStroke(
+            if (userSettings.channelCardStyle == com.example.settings.ChannelCardStyle.OUTLINED) 1.4.dp else 1.dp,
+            MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)
+        )
     ) {
         Column(modifier = Modifier.padding(12.dp)) {
             Row(
@@ -527,16 +564,17 @@ fun CompactChannelTile(
                 ChannelLogoAvatar(
                     logoUrl = channel.logoUrl,
                     channelName = channel.name,
-                    size = 48.dp
+                    size = (userSettings.channelLogoSize.sizeDp - 6).coerceAtLeast(38).dp
                 )
                 if (playable) {
                     LivePulseBadge()
                 }
             }
             Spacer(modifier = Modifier.height(10.dp))
+            val tileTitleStyle = MaterialTheme.typography.titleSmall
             Text(
                 text = channel.name,
-                style = MaterialTheme.typography.titleSmall,
+                style = tileTitleStyle.copy(fontSize = tileTitleStyle.fontSize * userSettings.channelNameTextSize.scale),
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -560,6 +598,7 @@ fun FeaturedHeroCard(
     onWatch: (Channel) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val userSettings = com.example.ui.theme.LocalAppUserSettings.current
     Card(
         modifier = modifier
             .fillMaxWidth()
@@ -568,7 +607,7 @@ fun FeaturedHeroCard(
             .clickable(enabled = channel != null && channel.isLivePlayable) {
                 if (channel != null && channel.isLivePlayable) onWatch(channel)
             },
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape((userSettings.cardCornerRadiusDp + 4).coerceIn(10, 28).dp),
         border = BorderStroke(1.dp, ElectricBlue.copy(alpha = 0.45f))
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
@@ -649,7 +688,7 @@ fun FeaturedHeroCard(
                             text = if (channel != null) {
                                 buildString {
                                     if (channel.countryFlag.isNotBlank()) append("${channel.countryFlag} ")
-                                    append(channel.countryName.ifBlank { channel.countryCode })
+                                    append(channel.bilingualCountryName().ifBlank { channel.countryCode })
                                     if (channel.language.isNotBlank()) append(" • ${channel.language}")
                                 }
                             } else {
@@ -712,11 +751,12 @@ fun CountryCard(
     val verifiedDisplay = verifiedWorkingCount ?: channelCount.toLong()
     val pendingDisplay = pendingVerificationCount ?: pendingCount.toLong()
 
+    val userSettings = com.example.ui.theme.LocalAppUserSettings.current
     Card(
         modifier = modifier
             .testTag("country_card_${country.code}")
             .clickable(onClick = onClick),
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(userSettings.cardCornerRadiusDp.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
         ),
@@ -750,10 +790,10 @@ fun CountryCard(
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    text = country.name,
+                    text = country.bilingualDisplayName(),
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Row(
@@ -802,7 +842,12 @@ fun CountryCard(
                 }
                 Text(
                     text = buildString {
-                        if (country.nativeName.isNotBlank() && country.nativeName != country.name) {
+                        if (country.code.isNotBlank()) append("${country.code.uppercase()} • ")
+                        val bn = country.effectiveBengaliName()
+                        if (country.nativeName.isNotBlank() &&
+                            !country.nativeName.equals(country.name, ignoreCase = true) &&
+                            country.nativeName != bn
+                        ) {
                             append("${country.nativeName} • ")
                         } else {
                             append("${country.region} • ")
@@ -834,11 +879,12 @@ fun CategoryTile(
     modifier: Modifier = Modifier
 ) {
     val accent = parseHexColor(category.accentHex, ElectricBlue)
+    val userSettings = com.example.ui.theme.LocalAppUserSettings.current
     Card(
         modifier = modifier
             .testTag("category_tile_${category.id}")
             .clickable(onClick = onClick),
-        shape = MaterialTheme.shapes.medium,
+        shape = RoundedCornerShape(userSettings.cardCornerRadiusDp.dp),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainer
         ),

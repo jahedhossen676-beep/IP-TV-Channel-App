@@ -77,9 +77,13 @@ data class ExplorerCategorySpec(
     val firestoreCategory: String,
     val iconKey: String,
     val accentHex: String,
-    val keywordRefinements: List<String> = emptyList()
+    val keywordRefinements: List<String> = emptyList(),
+    val alternateCategories: List<String> = emptyList(),
+    val matchAllCategoriesWhenKeywordRefined: Boolean = false
 ) {
     val usesKeywordRefinement: Boolean get() = keywordRefinements.isNotEmpty()
+    val allNormalizedCategories: List<String>
+        get() = (listOf(firestoreCategory, displayName) + alternateCategories).distinct()
 }
 
 object ExplorerCatalogSpecs {
@@ -100,13 +104,21 @@ object ExplorerCatalogSpecs {
         ExplorerCategorySpec("Entertainment", "বিনোদন", "Entertainment TV", "entertainment", "#8B5CF6"),
         ExplorerCategorySpec("Movies", "মুভিজ", "Movie TV", "movies", "#F59E0B"),
         ExplorerCategorySpec("Music", "মিউজিক", "Music TV", "music", "#EC4899"),
-        ExplorerCategorySpec("Kids", "কিডস", "Kids TV", "kids", "#38BDF8"),
+        ExplorerCategorySpec(
+            "Kids", "কিডস", "Kids TV", "kids", "#38BDF8",
+            alternateCategories = listOf("Cartoon TV")
+        ),
         ExplorerCategorySpec("Documentary", "ডকুমেন্টারি", "Documentary TV", "documentary", "#14B8A6"),
         ExplorerCategorySpec("Education", "শিক্ষামূলক", "Educational TV", "educational", "#4F46E5"),
         ExplorerCategorySpec("Religious", "ধর্মীয়", "Religious TV", "religious", "#22C55E"),
         ExplorerCategorySpec("Government", "সরকারি", "Government TV", "government", "#0284C7"),
         ExplorerCategorySpec("Public Broadcasting", "পাবলিক ব্রডকাস্টিং", "National TV", "national", "#1D4ED8"),
-        ExplorerCategorySpec("International", "আন্তর্জাতিক", "International TV", "international", "#3B82F6"),
+        ExplorerCategorySpec(
+            "International", "আন্তর্জাতিক", "International TV", "international", "#3B82F6",
+            keywordRefinements = listOf("international", "world", "global", "al jazeera", "dw ", "france 24", "trt world", "nhk world", "euronews", "cgtn", "bbc world", "cnn"),
+            alternateCategories = listOf("News TV", "Documentary TV", "Cultural TV"),
+            matchAllCategoriesWhenKeywordRefined = true
+        ),
         ExplorerCategorySpec("Lifestyle", "লাইফস্টাইল", "Lifestyle TV", "lifestyle", "#F43F5E"),
         ExplorerCategorySpec("Business", "বিজনেস", "Business TV", "business", "#0D9488"),
         ExplorerCategorySpec(
@@ -143,7 +155,8 @@ data class ChannelExplorerFilter(
     val language: String = "",
     val playbackType: String = "All",
     val accessType: String = "All",
-    val statusFilter: ChannelStatusFilter = ChannelStatusFilter.ALL
+    val statusFilter: ChannelStatusFilter = ChannelStatusFilter.ALL,
+    val liveOnly: Boolean = false
 ) {
     val cleanQuery: String get() = nameQuery.trim().lowercase()
     val cleanCountryCode: String get() = countryCode.trim().uppercase().takeIf { it != "ALL" }.orEmpty()
@@ -157,7 +170,8 @@ data class ChannelExplorerFilter(
             cleanLanguage.isEmpty() &&
             playbackType == "All" &&
             accessType == "All" &&
-            statusFilter == ChannelStatusFilter.ALL
+            statusFilter == ChannelStatusFilter.ALL &&
+            !liveOnly
 
     fun cacheKey(pageSize: Long): String = buildString {
         append("q=").append(cleanQuery)
@@ -167,6 +181,7 @@ data class ChannelExplorerFilter(
         append("|pb=").append(playbackType)
         append("|ac=").append(accessType)
         append("|st=").append(statusFilter.key)
+        append("|lv=").append(liveOnly)
         append("|sz=").append(pageSize)
     }
 
@@ -309,13 +324,19 @@ object LocalCatalogPaginator {
         } else {
             val spec = ExplorerCatalogSpecs.findCategorySpec(filter.cleanCategory)
             if (spec != null && spec.usesKeywordRefinement && !spec.firestoreCategory.equals(filter.cleanCategory, ignoreCase = true)) {
+                val directMatch = spec.matchAllCategoriesWhenKeywordRefined && (
+                    channel.category.equals(spec.firestoreCategory, ignoreCase = true) ||
+                        channel.category.equals(spec.displayName, ignoreCase = true)
+                    )
                 val parentOk = channel.category.equals(spec.firestoreCategory, ignoreCase = true) ||
-                    channel.category.equals(spec.displayName, ignoreCase = true)
+                    channel.category.equals(spec.displayName, ignoreCase = true) ||
+                    spec.alternateCategories.any { channel.category.equals(it, ignoreCase = true) }
                 val hay = "${channel.name} ${channel.description} ${channel.category}".lowercase()
-                parentOk && spec.keywordRefinements.any { hay.contains(it) }
+                directMatch || (parentOk && spec.keywordRefinements.any { hay.contains(it) })
+            } else if (spec != null) {
+                spec.allNormalizedCategories.any { channel.category.equals(it, ignoreCase = true) }
             } else {
-                channel.category.equals(filter.cleanCategory, ignoreCase = true) ||
-                    (spec != null && channel.category.equals(spec.firestoreCategory, ignoreCase = true))
+                channel.category.equals(filter.cleanCategory, ignoreCase = true)
             }
         }
 
@@ -336,16 +357,18 @@ object LocalCatalogPaginator {
             else -> true
         }
 
-        val matchStatus = filter.statusFilter.matches(channel)
+        val matchStatus = filter.statusFilter.matches(channel) && (!filter.liveOnly || channel.isLivePlayable)
 
         val q = filter.cleanQuery
+        val matchingCodes = if (q.isNotEmpty()) com.example.data.seed.WorldCountriesCatalog.findCountryCodesMatchingQuery(q) else emptySet()
         val matchQuery = q.isEmpty() ||
             channel.name.contains(q, ignoreCase = true) ||
             channel.countryName.contains(q, ignoreCase = true) ||
             channel.countryCode.contains(q, ignoreCase = true) ||
             channel.category.contains(q, ignoreCase = true) ||
             channel.language.contains(q, ignoreCase = true) ||
-            channel.networkType.contains(q, ignoreCase = true)
+            channel.networkType.contains(q, ignoreCase = true) ||
+            (matchingCodes.isNotEmpty() && channel.countryCode.uppercase() in matchingCodes)
 
         return matchCountry && matchCategory && matchLanguage &&
             matchPlayback && matchAccess && matchStatus && matchQuery

@@ -18,6 +18,7 @@ import com.example.data.network.XtreamCodesService
 import com.example.data.local.LocalCatalogStats
 import com.example.data.local.LocalChannelCatalogRepository
 import com.example.data.preferences.AppPreferences
+import com.example.data.repository.FirestoreQuotaGuard
 import com.example.data.repository.IptvRepository
 import com.example.data.repository.resolveEmailAddress
 import com.example.data.seed.BundledCatalogAssetLoader
@@ -25,7 +26,11 @@ import com.example.data.seed.CatalogSeeder
 import com.example.data.seed.WorldCountriesCatalog
 import com.example.playback.PlaybackRuntimeState
 import com.example.playback.VideoQualityPreference
+import com.example.settings.AppThemeMode
+import com.example.settings.AppUserSettings
+import com.example.settings.isArgbDark
 import com.example.ui.strings.AppLanguage
+import com.example.update.AppUpdateNotifier
 import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.firestore.FirebaseFirestoreException
@@ -68,17 +73,6 @@ class IptvViewModel(
     private val _isCatalogSeeding = MutableStateFlow(false)
     val isCatalogSeeding: StateFlow<Boolean> = _isCatalogSeeding.asStateFlow()
 
-    private val _cachedCatalogCounts = MutableStateFlow(30_351L to 10_429L)
-    val cachedCatalogCounts: StateFlow<Pair<Long, Long>> = _cachedCatalogCounts.asStateFlow()
-
-    private val _directCatalogStats = MutableStateFlow<LocalCatalogStats?>(
-        LocalCatalogStats(
-            totalChannels = 30_351L,
-            availablePlayableChannels = 10_429L,
-            isSeeded = true
-        )
-    )
-
     private val _statusMessage = MutableStateFlow<String?>(null)
     val statusMessage: StateFlow<String?> = _statusMessage.asStateFlow()
 
@@ -103,10 +97,26 @@ class IptvViewModel(
     val preferredQuality: StateFlow<VideoQualityPreference> = preferences.preferredQualityFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), VideoQualityPreference.AUTO)
 
+    val userSettings: StateFlow<AppUserSettings> = preferences.userSettingsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), AppUserSettings())
+
     val lastTopLevelRoute: StateFlow<String> = preferences.lastTopLevelRouteFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), "home")
 
     private val localCatalogRepo: LocalChannelCatalogRepository? = localCatalogRepository
+
+    private val initialDaoCachedStats: LocalCatalogStats? = localCatalogRepo?.cachedStatsSnapshot()
+
+    private val _cachedCatalogCounts = MutableStateFlow(
+        if (initialDaoCachedStats?.isSeeded == true) {
+            initialDaoCachedStats.totalChannels to initialDaoCachedStats.availablePlayableChannels
+        } else {
+            0L to 0L
+        }
+    )
+    val cachedCatalogCounts: StateFlow<Pair<Long, Long>> = _cachedCatalogCounts.asStateFlow()
+
+    private val _directCatalogStats = MutableStateFlow<LocalCatalogStats?>(initialDaoCachedStats)
 
     val localCatalogStats: StateFlow<LocalCatalogStats> =
         combine(
@@ -120,7 +130,11 @@ class IptvViewModel(
                 directStats?.isSeeded == true -> directStats
                 else -> flowStats
             }
-        }.stateIn(viewModelScope, SharingStarted.Eagerly, LocalCatalogStats())
+        }.stateIn(
+            viewModelScope,
+            SharingStarted.Eagerly,
+            initialDaoCachedStats ?: LocalCatalogStats()
+        )
 
     private val defaultSortedChannels: List<Channel> =
         sortChannels(CatalogSeeder.starterAllDirectoryChannels)
@@ -209,55 +223,11 @@ class IptvViewModel(
                 .thenBy { it.name.lowercase() }
         )
 
-    val countries: StateFlow<List<Country>> = repository.observeActiveCountries()
-        .map { list ->
-            if (list.isEmpty()) {
-                WorldCountriesCatalog.allCountries
-            } else if (list.size < 50) {
-                val existingCodes = list.map { it.code.uppercase() }.toSet()
-                (list + WorldCountriesCatalog.allCountries.filter { it.code.uppercase() !in existingCodes })
-                    .sortedBy { it.displayOrder }
-            } else {
-                list
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .catch { error ->
-            val firestoreError = unwrapFirestoreError(error)
-            if (firestoreError == null && error is CancellationException) throw error
-            Log.w(TAG, "Failed to observe countries", firestoreError ?: error)
-            emit(WorldCountriesCatalog.allCountries)
-        }
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            WorldCountriesCatalog.allCountries
-        )
+    val countries: StateFlow<List<Country>> = MutableStateFlow(WorldCountriesCatalog.allCountries)
+        .asStateFlow()
 
-    val categories: StateFlow<List<Category>> = repository.observeActiveCategories()
-        .map { list ->
-            if (list.isEmpty()) {
-                CatalogSeeder.defaultCategories
-            } else if (list.size < 20) {
-                val existingNames = list.map { it.name.lowercase() }.toSet()
-                (list + CatalogSeeder.defaultCategories.filter { it.name.lowercase() !in existingNames })
-                    .sortedBy { it.displayOrder }
-            } else {
-                list
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .catch { error ->
-            val firestoreError = unwrapFirestoreError(error)
-            if (firestoreError == null && error is CancellationException) throw error
-            Log.w(TAG, "Failed to observe categories", firestoreError ?: error)
-            emit(CatalogSeeder.defaultCategories)
-        }
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-            CatalogSeeder.defaultCategories
-        )
+    val categories: StateFlow<List<Category>> = MutableStateFlow(CatalogSeeder.defaultCategories)
+        .asStateFlow()
 
     val favorites: StateFlow<List<FavoriteChannel>> = repository.observeFavorites(currentUserId)
         .map { list -> list.sortedByDescending { it.createdAt ?: Timestamp(0, 0) } }
@@ -356,11 +326,11 @@ class IptvViewModel(
             }
         }
 
-        // 2. Instant cached catalog counts + fast Room slice + background seeding
+        // 2. Instant cached catalog counts + fast Room slice + one-time atomic seeding
         if (localRepo != null) {
             viewModelScope.launch(Dispatchers.IO) {
                 val cachedPair = runCatching { preferences.cachedCatalogCountsFlow.first() }.getOrDefault(0L to 0L)
-                if (cachedPair.first > 0L) {
+                if (cachedPair.first > 0L && _cachedCatalogCounts.value.first == 0L) {
                     _cachedCatalogCounts.value = cachedPair
                 }
                 val initialStats = runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
@@ -373,23 +343,25 @@ class IptvViewModel(
                     bundledCatalogState.value = quickSlice
                     explorerController.notifyBaselineUpdated()
                 }
-                if (fullCatalogLoader != null &&
-                    ((initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD || quickSlice.size < 1_000)
-                ) {
+                val needsInitialSeed = (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD
+                if (fullCatalogLoader != null && (needsInitialSeed || quickSlice.size < 1_000)) {
                     val fullPreload = runCatching { fullCatalogLoader.invoke() }.getOrDefault(emptyList())
                     if (fullPreload.isNotEmpty()) {
                         val preStats = BundledCatalogAssetLoader.computeStatsFromList(fullPreload)
+                        val startupSlice = BundledCatalogAssetLoader.buildPriorityStartupSlice(fullPreload, STARTUP_SLICE_LIMIT)
                         _directCatalogStats.value = preStats
                         _cachedCatalogCounts.value = preStats.totalChannels to preStats.availablePlayableChannels
-                        bundledCatalogState.value = fullPreload
+                        bundledCatalogState.value = startupSlice
                         explorerController.notifyBaselineUpdated()
                         runCatching {
                             preferences.saveCachedCatalogCounts(preStats.totalChannels, preStats.availablePlayableChannels)
                         }
                     }
                 }
-                if (seedRunner != null && (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD) {
+                var didSeedThisSession = false
+                if (seedRunner != null && needsInitialSeed) {
                     _isCatalogSeeding.value = true
+                    didSeedThisSession = true
                     try {
                         runCatching { seedRunner() }
                             .onFailure { Log.w(TAG, "Local catalog seed warning", it) }
@@ -401,17 +373,23 @@ class IptvViewModel(
                         bundledCatalogState.value = sliceAfterSeed
                     }
                 }
-                val stats = runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
+                val stats = if (didSeedThisSession) {
+                    runCatching { localRepo.readCurrentStatsDirectly() }.getOrNull()
+                } else {
+                    initialStats
+                }
                 if (stats != null && stats.isSeeded) {
                     _directCatalogStats.value = stats
                     _cachedCatalogCounts.value = stats.totalChannels to stats.availablePlayableChannels
-                    runCatching {
-                        preferences.saveCachedCatalogCounts(stats.totalChannels, stats.availablePlayableChannels)
+                    if (stats.totalChannels != cachedPair.first || stats.availablePlayableChannels != cachedPair.second) {
+                        runCatching {
+                            preferences.saveCachedCatalogCounts(stats.totalChannels, stats.availablePlayableChannels)
+                        }
                     }
                 }
                 explorerController.notifyBaselineUpdated()
                 explorerController.refreshGlobalMetrics()
-                if (stats != null && stats.totalChannels > 0L) {
+                if (didSeedThisSession && stats != null && stats.totalChannels > 0L) {
                     runCatching {
                         preferences.saveAutoSyncTelemetry(
                             AutoSyncTelemetry(
@@ -486,9 +464,19 @@ class IptvViewModel(
                 )
             }
             if (admin) {
-                repository.seedCatalogIfEmpty()
+                val localTotal = runCatching {
+                    localCatalogRepo?.readCurrentStatsDirectly()?.totalChannels ?: 0L
+                }.getOrDefault(0L)
+                if (localTotal < FULL_CATALOG_SEED_THRESHOLD &&
+                    !FirestoreQuotaGuard.isPaused() &&
+                    !FirestoreQuotaGuard.shouldSkipAutoSeedCheck()
+                ) {
+                    repository.seedCatalogIfEmpty()
+                }
             }
-            explorerController.refreshGlobalMetrics()
+            if (localRepo == null) {
+                explorerController.refreshGlobalMetrics()
+            }
         }
     }
 
@@ -567,6 +555,42 @@ class IptvViewModel(
         }
     }
 
+    fun updateUserSettings(updated: AppUserSettings) {
+        AppUpdateNotifier.updateNotificationPrefs(updated)
+        viewModelScope.launch {
+            preferences.saveUserSettings(updated)
+            val resolvedDark = when (updated.themeMode) {
+                AppThemeMode.LIGHT -> false
+                AppThemeMode.DARK, AppThemeMode.AMOLED -> true
+                AppThemeMode.CUSTOM -> isArgbDark(updated.customBackgroundArgb)
+                AppThemeMode.SYSTEM, AppThemeMode.DYNAMIC -> darkMode.value
+            }
+            if (resolvedDark != darkMode.value) {
+                val name = userProfile.value?.displayName ?: currentUser.displayName ?: "Viewer"
+                repository.updateUserProfilePreferences(name, language.value.code, resolvedDark)
+            }
+        }
+    }
+
+    fun resetAppearanceSettings() {
+        viewModelScope.launch {
+            preferences.resetAppearanceOnly()
+            _statusMessage.value = "Appearance theme reset to defaults"
+        }
+    }
+
+    fun resetAllSafePreferences() {
+        PlaybackRuntimeState.backgroundPlayEnabled = true
+        PlaybackRuntimeState.notifyPipParamsChanged()
+        AppUpdateNotifier.updateNotificationPrefs(AppUserSettings())
+        viewModelScope.launch {
+            preferences.resetAllSafePreferences()
+            val name = userProfile.value?.displayName ?: currentUser.displayName ?: "Viewer"
+            repository.updateUserProfilePreferences(name, AppLanguage.EN.code, true)
+            _statusMessage.value = "Settings reset to defaults (account & channels preserved)"
+        }
+    }
+
     fun setLastTopLevelRoute(route: String) {
         viewModelScope.launch {
             preferences.setLastTopLevelRoute(route)
@@ -594,6 +618,10 @@ class IptvViewModel(
     }
 
     fun retryChannels() {
+        if (FirestoreQuotaGuard.isPaused()) {
+            _statusMessage.value = FirestoreQuotaGuard.currentBengaliMessage()
+            return
+        }
         channelsRefreshTrigger.value += 1
         explorerController.refreshGlobalMetrics()
     }

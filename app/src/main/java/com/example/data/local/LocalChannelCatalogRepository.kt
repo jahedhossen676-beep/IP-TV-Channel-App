@@ -17,6 +17,7 @@ import com.example.data.repository.CountryChannelStats
 import com.example.data.repository.ExplorerCatalogSpecs
 import com.example.data.seed.BundledCatalogAssetLoader
 import com.example.data.seed.CatalogSeeder
+import com.example.data.seed.WorldCountriesCatalog
 import com.example.playback.DeveloperDiagnosticsState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
@@ -43,51 +44,29 @@ class LocalChannelCatalogRepository(
     private val writeMutex = Mutex()
 
     @Volatile
-    private var lastSnapshotStats: LocalCatalogStats = LocalCatalogStats()
+    private var lastSnapshotStats: LocalCatalogStats = cachedStatsFor(dao) ?: LocalCatalogStats()
 
     val statsFlow: Flow<LocalCatalogStats> = combine(
         dao.observeGlobalStats(),
         dao.observeCountryAggregates(),
         dao.observeCategoryAggregates()
     ) { global, countries, categories ->
-        val countryMap = countries.associateBy { it.countryCode.uppercase() }
-        val catMap = categories.associate { it.category.lowercase() to it.totalCount.toInt() }
-        LocalCatalogStats(
-            totalChannels = global.totalCount,
-            availablePlayableChannels = global.livePlayableCount,
-            verifiedWorkingChannels = global.verifiedWorkingCount,
-            youtubeLiveChannels = global.youtubeLiveCount,
-            pendingVerificationChannels = global.pendingVerificationCount,
-            metadataOnlyChannels = global.metadataOnlyCount,
-            brokenUnavailableChannels = global.brokenUnavailableCount,
-            authRequiredChannels = global.authRequiredCount,
-            geoRestrictedChannels = global.geoRestrictedCount,
-            vodOfflineChannels = global.vodOfflineCount,
-            disabledChannels = global.disabledCount,
-            invalidUrlChannels = global.invalidUrlCount,
-            expiredOr404Channels = global.expiredOr404Count,
-            temporarilyUnavailableChannels = global.temporarilyUnavailableCount,
-            missingLogoChannels = global.missingLogoCount,
-            httpsLogoChannels = global.httpsLogoCount,
-            httpLogoChannels = global.httpLogoCount,
-            countriesWithChannelsCount = global.countriesActiveCount.toInt(),
-            categoriesWithChannelsCount = global.categoriesActiveCount.toInt(),
-            bdTotalCount = global.bdTotalCount.toInt(),
-            bdLiveCount = global.bdLiveCount.toInt(),
-            inTotalCount = global.inTotalCount.toInt(),
-            inLiveCount = global.inLiveCount.toInt(),
-            countryStats = countryMap,
-            categoryCounts = catMap,
-            isSeeded = global.totalCount > 0L
-        ).also { lastSnapshotStats = it }
+        buildStatsFromAggregates(global, countries, categories).also {
+            lastSnapshotStats = it
+            cacheStatsFor(dao, it)
+        }
     }
 
     val backupsFlow: Flow<List<CatalogBackupSummary>> = dao.observeBackups()
 
-    fun currentStatsSnapshot(): LocalCatalogStats = lastSnapshotStats
+    fun currentStatsSnapshot(): LocalCatalogStats =
+        lastSnapshotStats.takeIf { it.isSeeded } ?: cachedStatsFor(dao) ?: lastSnapshotStats
+
+    fun cachedStatsSnapshot(): LocalCatalogStats? =
+        lastSnapshotStats.takeIf { it.isSeeded } ?: cachedStatsFor(dao)
 
     suspend fun getPrioritySlice(limit: Int = 850): List<Channel> = withContext(Dispatchers.IO) {
-        dao.getPrioritySlice(limit.coerceIn(50, 2000)).map { it.toDomain() }
+        dao.getPrioritySlice(limit.coerceIn(50, 2500)).map { it.toDomain() }
     }
 
     suspend fun findById(channelId: String): Channel? = withContext(Dispatchers.IO) {
@@ -109,9 +88,9 @@ class LocalChannelCatalogRepository(
     suspend fun getCategoryFilterChoices(categoryName: String): Pair<List<String>, List<String>> =
         withContext(Dispatchers.IO) {
             val spec = ExplorerCatalogSpecs.findCategorySpec(categoryName)
-            val effectiveCat = spec?.firestoreCategory ?: categoryName.trim()
-            val countries = dao.getDistinctCountriesForCategory(effectiveCat)
-            val langs = dao.getDistinctLanguagesForCategory(effectiveCat)
+            val cats = spec?.allNormalizedCategories ?: listOf(categoryName.trim())
+            val countries = cats.flatMap { dao.getDistinctCountriesForCategory(it) }.distinct().sorted()
+            val langs = cats.flatMap { dao.getDistinctLanguagesForCategory(it) }.distinct().sorted()
             countries to langs
         }
 
@@ -172,7 +151,8 @@ class LocalChannelCatalogRepository(
             val report = upsertChannelsLosslessly(
                 incoming = full,
                 skipDuplicates = true,
-                preserveExistingRecords = true
+                preserveExistingRecords = true,
+                atomic = true
             )
             val updatedCount = dao.countAll()
             val stats = readCurrentStatsDirectly()
@@ -180,51 +160,61 @@ class LocalChannelCatalogRepository(
                 uniqueCount = updatedCount.toInt(),
                 playableCount = stats.availablePlayableChannels.toInt()
             )
-            Log.i(TAG, "Seeded Room catalog -> total=$updatedCount, added=${report.imported}")
+            Log.i(TAG, "Seeded Room catalog atomically -> total=$updatedCount, added=${report.imported}")
             report
         }
     }
 
     suspend fun readCurrentStatsDirectly(): LocalCatalogStats = withContext(Dispatchers.IO) {
-        val total = dao.countAll()
-        val available = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE isLivePlayableCol = 1"))
-        val verified = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'VERIFIED WORKING'"))
-        val yt = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'OFFICIAL YOUTUBE LIVE'"))
-        val metaOnly = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'METADATA ONLY'"))
-        val broken = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'BROKEN / UNAVAILABLE'"))
-        val auth = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'AUTHORIZATION REQUIRED'"))
-        val geo = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'GEO RESTRICTED'"))
-        val vod = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'VOD / OFFLINE'"))
-        val disabled = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'DISABLED'"))
-        val invalid = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE status = 'invalid_url' OR healthStatus = 'invalid_url'"))
-        val expired404 = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE healthStatus IN ('http_404', 'http_410', 'expired')"))
-        val tempUnavail = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE healthStatus IN ('temporarily_unavailable', 'timeout')"))
-        val missingLogos = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE logoUrl = ''"))
-        val httpsLogos = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE logoUrl LIKE 'https://%'"))
-        val httpLogos = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE logoUrl LIKE 'http://%'"))
-        val countries = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(DISTINCT countryCode) FROM channels WHERE countryCode != ''")).toInt()
-        val cats = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(DISTINCT category) FROM channels WHERE category != ''")).toInt()
-        LocalCatalogStats(
-            totalChannels = total,
-            availablePlayableChannels = available,
-            verifiedWorkingChannels = verified,
-            youtubeLiveChannels = yt,
-            pendingVerificationChannels = dao.countChannelsRaw(SimpleSQLiteQuery("SELECT COUNT(*) FROM channels WHERE advancedStatusLabel = 'PENDING VERIFICATION'")),
-            metadataOnlyChannels = metaOnly,
-            brokenUnavailableChannels = broken,
-            authRequiredChannels = auth,
-            geoRestrictedChannels = geo,
-            vodOfflineChannels = vod,
-            disabledChannels = disabled,
-            invalidUrlChannels = invalid,
-            expiredOr404Channels = expired404,
-            temporarilyUnavailableChannels = tempUnavail,
-            missingLogoChannels = missingLogos,
-            httpsLogoChannels = httpsLogos,
-            httpLogoChannels = httpLogos,
-            countriesWithChannelsCount = countries,
-            categoriesWithChannelsCount = cats,
-            isSeeded = total > 0L
+        val global = dao.getGlobalStatsSnapshot()
+        if (global.totalCount == 0L) {
+            return@withContext LocalCatalogStats().also {
+                lastSnapshotStats = it
+                clearStatsFor(dao)
+            }
+        }
+        val countries = dao.getCountryAggregatesSnapshot()
+        val categories = dao.getCategoryAggregatesSnapshot()
+        buildStatsFromAggregates(global, countries, categories).also {
+            lastSnapshotStats = it
+            cacheStatsFor(dao, it)
+        }
+    }
+
+    private fun buildStatsFromAggregates(
+        global: GlobalStatsRow,
+        countries: List<CountryAggregateRow>,
+        categories: List<CategoryAggregateRow>
+    ): LocalCatalogStats {
+        val countryMap = countries.associateBy { it.countryCode.uppercase() }
+        val catMap = categories.associate { it.category.lowercase() to it.totalCount.toInt() }
+        return LocalCatalogStats(
+            totalChannels = global.totalCount,
+            availablePlayableChannels = global.livePlayableCount,
+            verifiedWorkingChannels = global.verifiedWorkingCount,
+            youtubeLiveChannels = global.youtubeLiveCount,
+            pendingVerificationChannels = global.pendingVerificationCount,
+            metadataOnlyChannels = global.metadataOnlyCount,
+            brokenUnavailableChannels = global.brokenUnavailableCount,
+            authRequiredChannels = global.authRequiredCount,
+            geoRestrictedChannels = global.geoRestrictedCount,
+            vodOfflineChannels = global.vodOfflineCount,
+            disabledChannels = global.disabledCount,
+            invalidUrlChannels = global.invalidUrlCount,
+            expiredOr404Channels = global.expiredOr404Count,
+            temporarilyUnavailableChannels = global.temporarilyUnavailableCount,
+            missingLogoChannels = global.missingLogoCount,
+            httpsLogoChannels = global.httpsLogoCount,
+            httpLogoChannels = global.httpLogoCount,
+            countriesWithChannelsCount = global.countriesActiveCount.toInt(),
+            categoriesWithChannelsCount = global.categoriesActiveCount.toInt(),
+            bdTotalCount = global.bdTotalCount.toInt(),
+            bdLiveCount = global.bdLiveCount.toInt(),
+            inTotalCount = global.inTotalCount.toInt(),
+            inLiveCount = global.inLiveCount.toInt(),
+            countryStats = countryMap,
+            categoryCounts = catMap,
+            isSeeded = global.totalCount > 0L
         )
     }
 
@@ -297,6 +287,7 @@ class LocalChannelCatalogRepository(
         incoming: List<Channel>,
         skipDuplicates: Boolean = true,
         preserveExistingRecords: Boolean = true,
+        atomic: Boolean = false,
         onProgress: ((saved: Int, total: Int) -> Unit)? = null
     ): BulkImportReport = writeMutex.withLock {
         withContext(Dispatchers.IO) {
@@ -370,12 +361,18 @@ class LocalChannelCatalogRepository(
 
             if (toWrite.isNotEmpty()) {
                 val totalWrite = toWrite.size
-                var idx = 0
-                while (idx < totalWrite) {
-                    val end = (idx + 1000).coerceAtMost(totalWrite)
-                    dao.upsertBatch(toWrite.subList(idx, end))
-                    idx = end
-                    onProgress?.invoke(idx, totalWrite)
+                if (atomic && onProgress == null) {
+                    // Single SQLite WAL transaction: faster fsyncs & eliminates intermediate
+                    // 726 -> 1,700 -> 2,700 Room Flow emissions during initial 30K seeding.
+                    dao.upsertAllChunked(toWrite, chunkSize = 1000)
+                } else {
+                    var idx = 0
+                    while (idx < totalWrite) {
+                        val end = (idx + 1000).coerceAtMost(totalWrite)
+                        dao.upsertBatch(toWrite.subList(idx, end))
+                        idx = end
+                        onProgress?.invoke(idx, totalWrite)
+                    }
                 }
             }
 
@@ -420,19 +417,25 @@ class LocalChannelCatalogRepository(
             append("viewCount DESC, nameLower ASC ")
             append("LIMIT ? OFFSET ?")
         }
-        val queryArgs = args + listOf(safeSize + if (excludeIds.isEmpty()) 1 else excludeIds.size.coerceAtMost(200) + 1, safeOffset)
-        val rows = dao.queryChannelsRaw(SimpleSQLiteQuery(sql, queryArgs.toTypedArray()))
-
         val mapped = ArrayList<Channel>(safeSize)
-        var consumed = 0
-        for (entity in rows) {
-            consumed++
-            if (entity.id !in excludeIds) {
-                mapped.add(entity.toDomain())
-                if (mapped.size >= safeSize) break
+        var currentOffset = safeOffset
+        val fetchWindow = maxOf(safeSize + 16, minOf(250, safeSize * 2))
+        while (mapped.size < safeSize && currentOffset < totalMatching) {
+            val queryArgs = args + listOf(fetchWindow, currentOffset)
+            val rows = dao.queryChannelsRaw(SimpleSQLiteQuery(sql, queryArgs.toTypedArray()))
+            if (rows.isEmpty()) break
+            var consumedInBatch = 0
+            for (entity in rows) {
+                consumedInBatch++
+                if (entity.id !in excludeIds) {
+                    mapped.add(entity.toDomain())
+                    if (mapped.size >= safeSize) break
+                }
             }
+            currentOffset += consumedInBatch
+            if (rows.size < fetchWindow) break
         }
-        val nextOffset = safeOffset + consumed
+        val nextOffset = currentOffset
         val hasMore = nextOffset < totalMatching
         ChannelPageResult(
             items = mapped,
@@ -443,6 +446,109 @@ class LocalChannelCatalogRepository(
             totalMatchingLocal = totalMatching,
             clientRefinementNote = filter.buildClientRefinementNote()
         )
+    }
+
+    suspend fun searchAdminPaged(
+        query: String,
+        statusFilterKey: String,
+        offset: Int = 0,
+        pageSize: Int = 80
+    ): ChannelPageResult = withContext(Dispatchers.IO) {
+        val safeOffset = offset.coerceAtLeast(0)
+        val safeSize = pageSize.coerceIn(10, 250)
+        val clauses = ArrayList<String>(4)
+        val args = ArrayList<Any>(16)
+
+        val statusSql = adminStatusSqlClause(statusFilterKey)
+        if (statusSql != null) {
+            clauses.add(statusSql)
+        }
+
+        val cleanQuery = query.trim().lowercase()
+        if (cleanQuery.isNotEmpty()) {
+            val pat = "%$cleanQuery%"
+            val matchingCodes = WorldCountriesCatalog.findCountryCodesMatchingQuery(cleanQuery)
+            val codeInClause = if (matchingCodes.isNotEmpty()) {
+                val placeholders = matchingCodes.joinToString(",") { "?" }
+                " OR UPPER(countryCode) IN ($placeholders)"
+            } else ""
+            clauses.add(
+                "(nameLower LIKE ? OR LOWER(countryName) LIKE ? OR LOWER(countryCode) LIKE ? OR LOWER(category) LIKE ? OR LOWER(language) LIKE ? OR LOWER(streamFormat) LIKE ? OR LOWER(accessType) LIKE ? OR LOWER(playbackType) LIKE ? OR LOWER(description) LIKE ? OR LOWER(networkType) LIKE ? OR LOWER(source) LIKE ?$codeInClause)"
+            )
+            repeat(11) { args.add(pat) }
+            if (matchingCodes.isNotEmpty()) {
+                matchingCodes.forEach { args.add(it) }
+            }
+        }
+
+        val whereSql = if (clauses.isEmpty()) "" else "WHERE " + clauses.joinToString(" AND ")
+        val totalMatching = dao.countChannelsRaw(
+            SimpleSQLiteQuery("SELECT COUNT(*) FROM channels $whereSql", args.toTypedArray())
+        ).toInt()
+
+        val sql = buildString {
+            append("SELECT * FROM channels ")
+            append(whereSql)
+            append(" ORDER BY ")
+            append("CASE WHEN advancedStatusLabel = 'VERIFIED WORKING' THEN 0 ")
+            append("WHEN isLivePlayableCol = 1 THEN 1 ")
+            append("WHEN advancedStatusLabel = 'PENDING VERIFICATION' THEN 2 ")
+            append("ELSE 3 END ASC, ")
+            append("viewCount DESC, nameLower ASC ")
+            append("LIMIT ? OFFSET ?")
+        }
+        val rows = dao.queryChannelsRaw(SimpleSQLiteQuery(sql, (args + listOf(safeSize, safeOffset)).toTypedArray()))
+        val mapped = rows.map { it.toDomain() }
+        val nextOffset = safeOffset + rows.size
+        ChannelPageResult(
+            items = mapped,
+            lastCursor = null,
+            localOffsetCursor = nextOffset,
+            hasMore = nextOffset < totalMatching,
+            fromServer = false,
+            totalMatchingLocal = totalMatching
+        )
+    }
+
+    suspend fun readAdminStatusCounts(): Map<String, Int> = withContext(Dispatchers.IO) {
+        val keys = listOf(
+            "All", "working", "verified_working", "pending_verification", "metadata_only",
+            "geo_restricted", "direct_hls", "youtube", "vod_offline", "free", "paid",
+            "directory_only", "unverified", "http_404", "http_403", "auth_required",
+            "temp_unavailable", "broken", "offline", "invalid_url", "disabled"
+        )
+        val result = LinkedHashMap<String, Int>(keys.size)
+        for (k in keys) {
+            val clause = adminStatusSqlClause(k)
+            val sql = if (clause == null) "SELECT COUNT(*) FROM channels" else "SELECT COUNT(*) FROM channels WHERE $clause"
+            result[k] = dao.countChannelsRaw(SimpleSQLiteQuery(sql)).toInt()
+        }
+        result
+    }
+
+    private fun adminStatusSqlClause(statusKey: String): String? = when (statusKey) {
+        "All" -> null
+        "working" -> "isLivePlayableCol = 1"
+        "verified_working" -> "advancedStatusLabel = 'VERIFIED WORKING'"
+        "pending_verification" -> "advancedStatusLabel = 'PENDING VERIFICATION'"
+        "metadata_only" -> "advancedStatusLabel = 'METADATA ONLY'"
+        "geo_restricted" -> "advancedStatusLabel = 'GEO RESTRICTED'"
+        "direct_hls" -> "isLivePlayableCol = 1 AND playbackMethod != 'YOUTUBE_EMBED' AND streamFormat != 'YOUTUBE' AND LOWER(streamUrl) NOT LIKE '%youtube.com/%' AND LOWER(streamUrl) NOT LIKE '%youtu.be/%'"
+        "youtube" -> "isLivePlayableCol = 1 AND (playbackMethod = 'YOUTUBE_EMBED' OR streamFormat = 'YOUTUBE' OR LOWER(streamUrl) LIKE '%youtube.com/%' OR LOWER(streamUrl) LIKE '%youtu.be/%')"
+        "vod_offline" -> "isLivePlayableCol = 0 AND youtubeChannelId != ''"
+        "free" -> "isLivePlayableCol = 1 AND LOWER(accessType) NOT LIKE '%paid%' AND LOWER(accessType) NOT LIKE '%subscription%'"
+        "paid" -> "(LOWER(accessType) LIKE '%paid%' OR LOWER(accessType) LIKE '%subscription%' OR status = 'paid' OR status = 'auth_required' OR LOWER(healthStatus) = 'http_403' OR LOWER(healthStatus) = 'auth_required')"
+        "directory_only" -> "streamUrl = '' AND youtubeChannelId = '' AND youtubeVideoId = ''"
+        "unverified" -> "isLivePlayableCol = 0 AND status != 'disabled' AND status != 'invalid_url' AND LOWER(healthStatus) != 'invalid_url' AND status != 'broken' AND status != 'auth_required' AND LOWER(healthStatus) != 'http_403'"
+        "http_404" -> "isLivePlayableCol = 0 AND status = 'broken' AND (LOWER(healthStatus) = 'http_404' OR (LOWER(healthStatus) = 'broken' AND LOWER(healthError) LIKE '%http 404%'))"
+        "http_403" -> "isLivePlayableCol = 0 AND status != 'invalid_url' AND LOWER(healthStatus) != 'invalid_url' AND (LOWER(healthStatus) = 'http_403' OR (status = 'auth_required' AND LOWER(healthError) LIKE '%http 403%'))"
+        "auth_required" -> "isLivePlayableCol = 0 AND status != 'invalid_url' AND LOWER(healthStatus) != 'invalid_url' AND LOWER(healthStatus) != 'http_403' AND (status = 'auth_required' OR LOWER(healthStatus) = 'auth_required')"
+        "temp_unavailable" -> "isLivePlayableCol = 0 AND status = 'broken' AND LOWER(healthStatus) NOT IN ('http_404', 'http_403', 'auth_required', 'invalid_url') AND LOWER(healthError) NOT LIKE '%http 404%'"
+        "broken" -> "LOWER(status) = 'broken'"
+        "offline" -> "(LOWER(status) = 'broken' OR status = 'invalid_url' OR LOWER(healthStatus) = 'invalid_url')"
+        "invalid_url" -> "isLivePlayableCol = 0 AND status != 'disabled' AND (status = 'invalid_url' OR LOWER(healthStatus) = 'invalid_url')"
+        "disabled" -> "LOWER(status) = 'disabled'"
+        else -> null
     }
 
     suspend fun countMatching(filter: ChannelExplorerFilter): Long = withContext(Dispatchers.IO) {
@@ -496,23 +602,36 @@ class LocalChannelCatalogRepository(
                     // Metadata-only channels must never be promoted to Working/Active.
                     continue
                 }
+                val isGeo = raw.statusCategory == "region_restricted" || raw.statusCategory == "geo_restricted"
+                val isTransient = raw.statusCategory == "temporarily_unavailable" ||
+                    raw.statusCategory == "timeout" ||
+                    raw.statusCategory == "rate_limited"
                 val nextStatus = when {
                     raw.isHealthy -> ChannelStatus.ACTIVE.value
                     !autoFlagBroken -> cur.status
+                    isGeo -> if (cur.status == ChannelStatus.ACTIVE.value) ChannelStatus.ACTIVE.value else cur.status
+                    isTransient -> cur.status
                     raw.statusCategory == "auth_required" || raw.statusCategory == "http_403" -> ChannelStatus.AUTH_REQUIRED.value
                     raw.statusCategory == "invalid_url" -> ChannelStatus.INVALID_URL.value
-                    raw.statusCategory == "temporarily_unavailable" || raw.statusCategory == "timeout" -> ChannelStatus.BROKEN.value
                     else -> ChannelStatus.BROKEN.value
                 }
-                val nextHealth = if (raw.isHealthy) "healthy" else raw.statusCategory
+                val nextHealth = when {
+                    raw.isHealthy -> "healthy"
+                    isGeo -> "region_restricted"
+                    else -> raw.statusCategory
+                }
                 val next = cur.copy(
                     status = nextStatus,
                     healthStatus = nextHealth,
                     healthError = if (raw.isHealthy) "" else raw.errorMessage,
-                    isPermanentError = raw.isPermanent,
+                    isPermanentError = if (isGeo || isTransient) false else raw.isPermanent,
                     lastCheckedMs = now,
                     lastSuccessfulPlaybackMs = if (raw.isHealthy) now else cur.lastSuccessfulPlaybackMs,
-                    streamVerified = raw.isHealthy
+                    streamVerified = when {
+                        raw.isHealthy -> true
+                        isTransient || isGeo -> cur.streamVerified
+                        else -> false
+                    }
                 )
                 updated.add(ChannelEntity.fromDomain(next))
             }
@@ -663,22 +782,34 @@ class LocalChannelCatalogRepository(
             if (spec != null && spec.usesKeywordRefinement &&
                 !spec.firestoreCategory.equals(filter.cleanCategory, ignoreCase = true)
             ) {
-                clauses.add("(category = ? COLLATE NOCASE OR category = ? COLLATE NOCASE)")
-                args.add(spec.firestoreCategory)
-                args.add(spec.displayName)
+                val allCats = spec.allNormalizedCategories
+                val catOr = allCats.joinToString(" OR ") { "category = ? COLLATE NOCASE" }
                 val expandedKwSql = ArrayList<String>(spec.keywordRefinements.size)
+                val kwArgs = ArrayList<Any>(spec.keywordRefinements.size * 3)
                 for (kw in spec.keywordRefinements) {
                     val pat = "%${kw.lowercase()}%"
                     expandedKwSql.add("(nameLower LIKE ? OR LOWER(description) LIKE ? OR LOWER(category) LIKE ?)")
-                    args.add(pat)
-                    args.add(pat)
-                    args.add(pat)
+                    kwArgs.add(pat)
+                    kwArgs.add(pat)
+                    kwArgs.add(pat)
                 }
-                clauses.add("(${expandedKwSql.joinToString(" OR ")})")
+                if (spec.matchAllCategoriesWhenKeywordRefined) {
+                    clauses.add("((category = ? COLLATE NOCASE OR category = ? COLLATE NOCASE) OR (($catOr) AND (${expandedKwSql.joinToString(" OR ")})))")
+                    args.add(spec.firestoreCategory)
+                    args.add(spec.displayName)
+                    allCats.forEach { args.add(it) }
+                    args.addAll(kwArgs)
+                } else {
+                    clauses.add("($catOr)")
+                    allCats.forEach { args.add(it) }
+                    clauses.add("(${expandedKwSql.joinToString(" OR ")})")
+                    args.addAll(kwArgs)
+                }
             } else if (spec != null) {
-                clauses.add("(category = ? COLLATE NOCASE OR category = ? COLLATE NOCASE)")
-                args.add(spec.firestoreCategory)
-                args.add(filter.cleanCategory)
+                val allCats = (spec.allNormalizedCategories + filter.cleanCategory).distinct()
+                val catOr = allCats.joinToString(" OR ") { "category = ? COLLATE NOCASE" }
+                clauses.add("($catOr)")
+                allCats.forEach { args.add(it) }
             } else {
                 clauses.add("category = ? COLLATE NOCASE")
                 args.add(filter.cleanCategory)
@@ -702,6 +833,10 @@ class LocalChannelCatalogRepository(
             "Paid / Subscription" -> clauses.add("(LOWER(accessType) LIKE '%paid%' OR LOWER(accessType) LIKE '%subscription%' OR status = 'auth_required' OR healthStatus = 'http_403')")
         }
 
+        if (filter.liveOnly) {
+            clauses.add("isLivePlayableCol = 1")
+        }
+
         if (filter.statusFilter != ChannelStatusFilter.ALL) {
             clauses.add("advancedStatusLabel = ?")
             args.add(filter.statusFilter.label)
@@ -709,12 +844,20 @@ class LocalChannelCatalogRepository(
 
         if (filter.cleanQuery.isNotEmpty()) {
             val pat = "%${filter.cleanQuery}%"
-            clauses.add("(nameLower LIKE ? OR LOWER(countryName) LIKE ? OR LOWER(countryCode) LIKE ? OR LOWER(category) LIKE ? OR LOWER(language) LIKE ?)")
+            val matchingCodes = WorldCountriesCatalog.findCountryCodesMatchingQuery(filter.cleanQuery)
+            val codeInClause = if (matchingCodes.isNotEmpty()) {
+                val placeholders = matchingCodes.joinToString(",") { "?" }
+                " OR UPPER(countryCode) IN ($placeholders)"
+            } else ""
+            clauses.add("(nameLower LIKE ? OR LOWER(countryName) LIKE ? OR LOWER(countryCode) LIKE ? OR LOWER(category) LIKE ? OR LOWER(language) LIKE ?$codeInClause)")
             args.add(pat)
             args.add(pat)
             args.add(pat)
             args.add(pat)
             args.add(pat)
+            if (matchingCodes.isNotEmpty()) {
+                matchingCodes.forEach { args.add(it) }
+            }
         }
 
         val whereSql = if (clauses.isEmpty()) "" else "WHERE " + clauses.joinToString(" AND ")
@@ -723,5 +866,17 @@ class LocalChannelCatalogRepository(
 
     companion object {
         private const val TAG = "LocalChannelCatalogRepo"
+        private val statsByDao = java.util.WeakHashMap<ChannelDao, LocalCatalogStats>()
+
+        private fun cachedStatsFor(dao: ChannelDao): LocalCatalogStats? =
+            synchronized(statsByDao) { statsByDao[dao] }
+
+        private fun cacheStatsFor(dao: ChannelDao, stats: LocalCatalogStats) {
+            synchronized(statsByDao) { statsByDao[dao] = stats }
+        }
+
+        private fun clearStatsFor(dao: ChannelDao) {
+            synchronized(statsByDao) { statsByDao.remove(dao) }
+        }
     }
 }

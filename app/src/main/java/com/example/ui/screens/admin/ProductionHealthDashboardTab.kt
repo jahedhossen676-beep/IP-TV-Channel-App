@@ -269,21 +269,29 @@ fun ProductionHealthDashboardTab(
         item {
             val fsIcon = if (quotaStatus.isPaused) Icons.Filled.CloudOff else Icons.Filled.CloudDone
             val fsColor = if (quotaStatus.isPaused) AmberWarning else EmeraldOnline
-            val syncMs = syncState.lastSyncTimeMs ?: 0L
-            val lastSyncText = when {
-                syncMs > 0L -> formatTimestamp(syncMs)
-                importHistory.timestampMs > 0L -> formatTimestamp(importHistory.timestampMs)
-                else -> "No remote sync this session"
-            }
+            val syncMs = maxOf(
+                syncState.lastSyncTimeMs ?: 0L,
+                quotaStatus.lastSyncCompletedAtMs,
+                importHistory.timestampMs
+            )
+            val lastSyncText = if (syncMs > 0L) formatTimestamp(syncMs) else "No remote sync this session"
             SectionHeaderCard(title = "Firestore Connection, Reads & Sync", icon = fsIcon, accent = fsColor) {
                 MetricRow(
                     "Firestore Status",
-                    if (quotaStatus.isPaused) "Paused (Quota Limit)" else "Online & Protected",
+                    if (quotaStatus.isPaused) "বিরতিতে (কোটা শেষ)" else "Online & Protected",
                     fsColor
                 )
                 MetricRow("Session Firestore Reads", quotaStatus.sessionReadCount.toString(), ElectricBlueBright)
+                MetricRow("Session Cache Hits", quotaStatus.sessionCacheHitCount.toString(), EmeraldOnline)
                 if (quotaStatus.isPaused) {
+                    MetricRow("Next Safe Resume (BD)", quotaStatus.nextRetryFormattedDhaka(), AmberWarning)
                     MetricRow("Next Safe Resume (UTC)", quotaStatus.nextRetryFormattedUtc(), AmberWarning)
+                    Text(
+                        text = quotaStatus.bengaliSummaryMessage(),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = AmberWarning,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
                 }
                 MetricRow("Last Successful Sync", lastSyncText, ElectricBlueBright)
                 MetricRow(

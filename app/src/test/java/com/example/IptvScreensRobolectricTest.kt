@@ -818,6 +818,39 @@ class IptvScreensRobolectricTest {
     }
 
     @Test
+    fun `settings existing update button shows Update Ready state without duplicate button`() {
+        var installClicked = false
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = true) {
+                SettingsScreen(
+                    strings = stringsFor(AppLanguage.EN),
+                    darkMode = true,
+                    language = AppLanguage.EN,
+                    backgroundPlayEnabled = true,
+                    preferredQuality = VideoQualityPreference.MAX_8K,
+                    onToggleDarkMode = {},
+                    onSelectLanguage = {},
+                    onToggleBackgroundPlay = {},
+                    onSelectPreferredQuality = {},
+                    onBack = {},
+                    updateUiState = com.example.update.AutoUpdateUiState(
+                        stage = com.example.update.AutoUpdateStage.READY_TO_INSTALL,
+                        readyVersionCode = 4,
+                        readyVersionName = "1.3",
+                        progress = 1f
+                    ),
+                    onCheckForUpdates = { installClicked = true }
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_check_updates_row"))
+        composeRule.onNodeWithText("Update Ready • Install v1.3 (4)").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_check_updates_row").performClick()
+        assertTrue(installClicked)
+    }
+
+    @Test
     fun `youtube player shows offline error immediately when network is disconnected`() {
         val ytChannel = Channel(
             id = "iptv_SomoyNewsTV_bd",
@@ -1515,18 +1548,6 @@ class IptvScreensRobolectricTest {
 
     @Test
     fun `home screen renders Live TV top showcase with pure live channels`() {
-        val dynamicVod = listOf(
-            com.example.data.model.EntertainmentMediaItem(
-                id = "vod_live_push_1",
-                displayTitle = "Admin Pushed Cinema",
-                contentType = "movie",
-                subCategory = "Bollywood",
-                language = "Hindi",
-                releaseYear = 2026,
-                popular = true,
-                trending = true
-            )
-        )
         composeRule.setContent {
             IpTvChannelTheme(darkTheme = true) {
                 HomeScreen(
@@ -1547,8 +1568,7 @@ class IptvScreensRobolectricTest {
                     onOpenCategory = {},
                     onOpenFavorites = {},
                     onOpenSettings = {},
-                    onOpenAdmin = {},
-                    vodMedia = dynamicVod
+                    onOpenAdmin = {}
                 )
             }
         }
@@ -1584,6 +1604,183 @@ class IptvScreensRobolectricTest {
         composeRule.onNodeWithText("blocked.viewer@gmail.com").assertIsDisplayed()
         composeRule.onNodeWithTag("blocked_sign_out_button").performClick()
         assertTrue(signedOut)
+    }
+
+    @Test
+    fun `regular user settings hides Device QA, disables developer diagnostics taps, and hides technical update details`() {
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = true) {
+                SettingsScreen(
+                    strings = stringsFor(AppLanguage.EN),
+                    darkMode = true,
+                    language = AppLanguage.EN,
+                    backgroundPlayEnabled = true,
+                    preferredQuality = VideoQualityPreference.MAX_8K,
+                    onToggleDarkMode = {},
+                    onSelectLanguage = {},
+                    onToggleBackgroundPlay = {},
+                    onSelectPreferredQuality = {},
+                    onBack = {},
+                    onOpenDeviceQa = null,
+                    onOpenDeveloperDiagnostics = null,
+                    updateUiState = com.example.update.AutoUpdateUiState(
+                        stage = com.example.update.AutoUpdateStage.READY_TO_INSTALL,
+                        readyVersionCode = 8,
+                        readyVersionName = "1.8",
+                        progress = 1f
+                    ),
+                    onCheckForUpdates = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_check_updates_row"))
+        composeRule.onNodeWithText("Update Ready • Install v1.8 (8)").assertIsDisplayed()
+        composeRule.onNodeWithText("Tap to install update").assertIsDisplayed()
+        composeRule.onNodeWithText("SHA-256", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("GitHub", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("settings_device_qa_row").assertDoesNotExist()
+
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_version_footer"))
+        repeat(8) {
+            composeRule.onNodeWithTag("settings_version_footer").performClick()
+        }
+        composeRule.onNodeWithTag("dev_diagnostics_screen").assertDoesNotExist()
+    }
+
+    @Test
+    fun `user update dialog never shows browser download URL button or raw SHA-256 errors`() {
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = true) {
+                com.example.update.AppUpdateDialog(
+                    info = com.example.update.AppUpdateInfo(
+                        latestVersionCode = 9,
+                        latestVersionName = "1.9",
+                        updateTitle = "Update Available",
+                        releaseNotes = "**SHA-256 Checksum:** 11b32d48d6f4f68a93edefc38169e1d83f012ca25a3899e65408c93837be895a\nFaster streaming & fixes.",
+                        updateUrl = "https://github.com/jahedhossen676-beep/IP-TV-Channel-App/releases/download/v1.9-b9/app-debug.apk",
+                        forceUpdate = false
+                    ),
+                    currentVersionName = "1.8",
+                    currentVersionCode = 8,
+                    downloadError = "SHA-256 Checksum mismatch! Expected abc, got def.",
+                    onOpenInBrowser = { },
+                    onUpdateNow = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Faster streaming & fixes.").assertIsDisplayed()
+        composeRule.onNodeWithTag("app_update_open_browser_button").assertDoesNotExist()
+        composeRule.onNodeWithText("SHA-256", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("github.com", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("Retry").assertIsDisplayed()
+    }
+
+    @Test
+    fun `modern update dialog displays categorized Whats New, Ready state, and Update History in Light theme`() {
+        val sampleHistory = listOf(
+            com.example.data.preferences.AppUpdateHistoryEntry(
+                previousVersionLabel = "v1.7 (7)",
+                newVersionLabel = "v1.8 (8)",
+                newVersionCode = 8,
+                updatedAtMs = 1_767_000_000_000L,
+                status = "Installed"
+            )
+        )
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = false) {
+                com.example.update.AppUpdateDialog(
+                    info = com.example.update.AppUpdateInfo(
+                        latestVersionCode = 9,
+                        latestVersionName = "1.9",
+                        updateTitle = "Update Available",
+                        releaseNotes = "### New Features:\n- Smart quick search\n### Performance Improvements:\n- Faster stream startup",
+                        updateUrl = "https://github.com/jahedhossen676-beep/IP-TV-Channel-App/releases/download/v1.9-b9/app-debug.apk",
+                        forceUpdate = false
+                    ),
+                    currentVersionName = "1.8",
+                    currentVersionCode = 8,
+                    isReadyToInstall = true,
+                    updateHistory = sampleHistory,
+                    onUpdateNow = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("IP TV Channel").assertIsDisplayed()
+        composeRule.onNodeWithText("v1.8 (8)").assertIsDisplayed()
+        composeRule.onNodeWithText("v1.9 (9)").assertIsDisplayed()
+        composeRule.onNodeWithTag("app_update_ready_banner").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Update Ready to Install").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("New Features").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Smart quick search").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Performance Improvements").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Faster stream startup").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Update History").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("v1.7 (7) → v1.8 (8)").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Installed").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithText("Install Update").assertIsDisplayed()
+        composeRule.onNodeWithText("SHA-256", substring = true, ignoreCase = true).assertDoesNotExist()
+        composeRule.onNodeWithText("github.com", substring = true, ignoreCase = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun `modern update dialog displays clean empty state when release notes have no user details`() {
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = true) {
+                com.example.update.AppUpdateDialog(
+                    info = com.example.update.AppUpdateInfo(
+                        latestVersionCode = 10,
+                        latestVersionName = "2.0",
+                        updateTitle = "Update Available",
+                        releaseNotes = "",
+                        updateUrl = "https://github.com/jahedhossen676-beep/IP-TV-Channel-App/releases/download/v2.0-b10/app-debug.apk",
+                        forceUpdate = false
+                    ),
+                    currentVersionName = "1.9",
+                    currentVersionCode = 9,
+                    onUpdateNow = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("app_update_whats_new_section").assertIsDisplayed()
+        composeRule.onNodeWithText("No release notes provided for this version.").assertIsDisplayed()
+    }
+
+    @Test
+    fun `settings screen shows Update History card in Light theme with real empty state and single update button`() {
+        composeRule.setContent {
+            IpTvChannelTheme(darkTheme = false) {
+                SettingsScreen(
+                    strings = stringsFor(AppLanguage.EN),
+                    darkMode = false,
+                    language = AppLanguage.EN,
+                    backgroundPlayEnabled = true,
+                    preferredQuality = VideoQualityPreference.MAX_8K,
+                    onToggleDarkMode = {},
+                    onSelectLanguage = {},
+                    onToggleBackgroundPlay = {},
+                    onSelectPreferredQuality = {},
+                    onBack = {},
+                    updateUiState = com.example.update.AutoUpdateUiState(
+                        stage = com.example.update.AutoUpdateStage.UP_TO_DATE,
+                        updateHistory = emptyList()
+                    ),
+                    onCheckForUpdates = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_check_updates_row"))
+        composeRule.onNodeWithTag("settings_check_updates_row").assertIsDisplayed()
+        composeRule.onNodeWithTag("settings_screen").performScrollToNode(hasTestTag("settings_update_history_card"))
+        composeRule.onNodeWithText("Update History").assertIsDisplayed()
+        composeRule.onNodeWithText("No update history recorded yet.").assertIsDisplayed()
     }
 }
 

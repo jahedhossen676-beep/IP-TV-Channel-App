@@ -27,7 +27,11 @@ import com.google.firebase.auth.FirebaseAuthWebException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.OAuthProvider
+import com.google.firebase.auth.PhoneAuthCredential
+import com.google.firebase.auth.PhoneAuthOptions
+import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.auth
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
@@ -517,6 +521,123 @@ fun signOutUser(
                 runCatching { Firebase.auth.signOut() }
                 onSignOutComplete()
             }
+        }
+    }
+}
+
+data class PhoneOtpSession(
+    val e164PhoneNumber: String,
+    val verificationId: String,
+    val resendToken: PhoneAuthProvider.ForceResendingToken?
+)
+
+fun sendPhoneOtpHelper(
+    context: Context,
+    e164PhoneNumber: String,
+    resendToken: PhoneAuthProvider.ForceResendingToken? = null,
+    scope: CoroutineScope,
+    onCodeSent: (PhoneOtpSession) -> Unit,
+    onAutoVerified: () -> Unit,
+    onError: (String) -> Unit
+) {
+    val activity = context.findActivity()
+    if (activity == null) {
+        onError("Unable to open phone verification in this screen state. Please retry.")
+        return
+    }
+    val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
+        override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+            scope.launch {
+                try {
+                    Firebase.auth.signInWithCredential(credential).await()
+                    AuthDiagnostics.recordEvent("Phone OTP auto-verified")
+                    onAutoVerified()
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    val code = (e as? FirebaseAuthException)?.errorCode
+                    AuthDiagnostics.recordEvent("Phone auto-verify failed (${code ?: e.javaClass.simpleName})")
+                    onError(AuthErrorMapper.mapErrorMessage(code, e.localizedMessage))
+                }
+            }
+        }
+
+        override fun onVerificationFailed(e: com.google.firebase.FirebaseException) {
+            val code = (e as? FirebaseAuthException)?.errorCode
+            val raw = e.localizedMessage ?: e.message ?: "Phone verification failed."
+            val friendly = when {
+                code == "ERROR_OPERATION_NOT_ALLOWED" || raw.contains("operation is not allowed", ignoreCase = true) ->
+                    "Phone OTP login is not enabled in Firebase Console yet. Please enable Authentication → Sign-in method → Phone."
+                code == "ERROR_APP_NOT_AUTHORIZED" || raw.contains("app is not authorized", ignoreCase = true) ->
+                    "App fingerprint not authorized in Firebase Console. Please add SHA-1 and SHA-256 keys."
+                else -> AuthErrorMapper.mapErrorMessage(code, raw)
+            }
+            AuthDiagnostics.recordEvent("Phone OTP send failed (${code ?: e.javaClass.simpleName})")
+            Log.w("Auth", "Phone OTP verification failed: ${e.javaClass.simpleName}")
+            onError(friendly)
+        }
+
+        override fun onCodeSent(
+            verificationId: String,
+            token: PhoneAuthProvider.ForceResendingToken
+        ) {
+            AuthDiagnostics.recordEvent("Phone OTP code sent")
+            onCodeSent(
+                PhoneOtpSession(
+                    e164PhoneNumber = e164PhoneNumber,
+                    verificationId = verificationId,
+                    resendToken = token
+                )
+            )
+        }
+    }
+
+    val builder = PhoneAuthOptions.newBuilder(Firebase.auth)
+        .setPhoneNumber(e164PhoneNumber)
+        .setTimeout(60L, TimeUnit.SECONDS)
+        .setActivity(activity)
+        .setCallbacks(callbacks)
+    if (resendToken != null) {
+        builder.setForceResendingToken(resendToken)
+    }
+    runCatching {
+        PhoneAuthProvider.verifyPhoneNumber(builder.build())
+    }.onFailure { err ->
+        val code = (err as? FirebaseAuthException)?.errorCode
+        AuthDiagnostics.recordEvent("Phone verifyPhoneNumber exception (${err.javaClass.simpleName})")
+        onError(AuthErrorMapper.mapErrorMessage(code, err.localizedMessage))
+    }
+}
+
+fun verifyPhoneOtpHelper(
+    verificationId: String,
+    otpCode: String,
+    scope: CoroutineScope,
+    onSuccess: () -> Unit,
+    onError: (String) -> Unit
+) {
+    val cleanId = verificationId.trim()
+    val cleanCode = otpCode.trim()
+    if (cleanId.isEmpty()) {
+        onError("Verification session expired. Please request a new OTP code.")
+        return
+    }
+    scope.launch {
+        try {
+            val credential = PhoneAuthProvider.getCredential(cleanId, cleanCode)
+            val result = Firebase.auth.signInWithCredential(credential).await()
+            if (result.user != null) {
+                AuthDiagnostics.recordEvent("Phone OTP sign-in succeeded")
+                onSuccess()
+            } else {
+                onError("Unable to complete sign-in. Please request a new OTP code.")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val code = (e as? FirebaseAuthException)?.errorCode
+            AuthDiagnostics.recordEvent("Phone OTP verify failed (${code ?: e.javaClass.simpleName})")
+            onError(AuthErrorMapper.mapErrorMessage(code, e.localizedMessage))
         }
     }
 }

@@ -132,8 +132,13 @@ fun GlobalExplorerScreen(
     }
 
     val quickCountries = remember(countries) {
-        listOf("ALL" to "Worldwide") +
-            listOf("BD" to "BD", "IN" to "IN", "PK" to "PK", "US" to "US", "GB" to "GB", "DE" to "DE", "FR" to "FR", "JP" to "JP", "SA" to "SA", "AE" to "AE", "BR" to "BR")
+        val codes = listOf("BD", "IN", "PK", "US", "GB", "DE", "FR", "JP", "SA", "AE", "BR")
+        listOf("ALL" to "Worldwide") + codes.map { code ->
+            val match = countries.firstOrNull { it.code.equals(code, ignoreCase = true) }
+            val label = match?.let { "${it.flagEmoji} ${it.bilingualDisplayName()}" }
+                ?: "${com.example.data.seed.WorldCountriesCatalog.isoToFlagEmoji(code)} ${com.example.data.seed.WorldCountriesCatalog.bilingualDisplayName(code, code)}"
+            code to label
+        }
     }
     val featuredQuickCategories = remember {
         val core = listOf(
@@ -154,7 +159,8 @@ fun GlobalExplorerScreen(
     val activeCountryLabel = remember(state.filter.cleanCountryCode, countries) {
         val cc = state.filter.cleanCountryCode
         if (cc.isEmpty()) "Worldwide"
-        else countries.firstOrNull { it.code.equals(cc, ignoreCase = true) }?.let { "${it.flagEmoji} ${it.name}" } ?: cc
+        else countries.firstOrNull { it.code.equals(cc, ignoreCase = true) }?.let { "${it.flagEmoji} ${it.bilingualDisplayName()}" }
+            ?: "${com.example.data.seed.WorldCountriesCatalog.isoToFlagEmoji(cc)} ${com.example.data.seed.WorldCountriesCatalog.bilingualDisplayName(cc, cc)}"
     }
     val activeCategoryLabel = state.filter.cleanCategory.ifEmpty { "All Categories" }
 

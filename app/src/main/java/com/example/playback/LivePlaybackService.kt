@@ -14,15 +14,20 @@ import androidx.media3.exoplayer.DefaultLivePlaybackSpeedControl
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
 import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.example.MainActivity
+import com.example.settings.PlayerDecoderPreference
 import kotlin.math.min
 
 private val PERMANENT_HTTP_ERRORS = setOf(400, 401, 403, 404, 410, 451)
@@ -102,9 +107,13 @@ class LivePlaybackService : MediaSessionService() {
 
         val budget = DeviceMemoryProfile.budgetForContext(this)
         val networkTier = LivePlayerSessionManager.currentNetworkSpeedTier(this)
+        val livePrefs = PlaybackRuntimeState.livePlaybackPrefs.value
 
         val loadErrorHandlingPolicy = object : DefaultLoadErrorHandlingPolicy() {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+                if (!PlaybackRuntimeState.livePlaybackPrefs.value.autoRetryPlayback) {
+                    return C.TIME_UNSET
+                }
                 val httpCode = findPlaybackHttpStatusCode(loadErrorInfo.exception)
                 if (httpCode != null && httpCode in PERMANENT_HTTP_ERRORS) {
                     android.util.Log.w(
@@ -116,24 +125,53 @@ class LivePlaybackService : MediaSessionService() {
                 return min((loadErrorInfo.errorCount.coerceAtLeast(1) - 1) * 700L + 500L, 2_200L)
             }
 
-            override fun getMinimumLoadableRetryCount(dataType: Int): Int = budget.maxLoadableRetryCount
+            override fun getMinimumLoadableRetryCount(dataType: Int): Int =
+                if (PlaybackRuntimeState.livePlaybackPrefs.value.autoRetryPlayback) budget.maxLoadableRetryCount else 1
         }
+
+        val bufferDelta = livePrefs.bufferProfile.extraStallMs.toInt()
+        val effectiveMinBuf = (budget.exoMinBufferMs + bufferDelta).coerceIn(2_500, 35_000)
+        val effectiveMaxBuf = (budget.exoMaxBufferMs + bufferDelta).coerceAtLeast(effectiveMinBuf + 4_000)
+        val effectivePlayBuf = (budget.exoBufferForPlaybackMs + (bufferDelta / 3)).coerceIn(800, effectiveMinBuf)
+        val effectiveRebuf = (budget.exoBufferAfterRebufferMs + (bufferDelta / 2)).coerceIn(1_200, effectiveMinBuf)
 
         // Fast-startup live TV buffers: low first-frame threshold + memory-safe ceiling
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                budget.exoMinBufferMs,
-                budget.exoMaxBufferMs,
-                budget.exoBufferForPlaybackMs,
-                budget.exoBufferAfterRebufferMs
+                effectiveMinBuf,
+                effectiveMaxBuf,
+                effectivePlayBuf,
+                effectiveRebuf
             )
             .setTargetBufferBytes(budget.exoTargetBufferBytes)
             .setBackBuffer(4_000, false)
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
+        val codecSelector = object : MediaCodecSelector {
+            override fun getDecoderInfos(
+                mimeType: String,
+                requiresSecureDecoder: Boolean,
+                requiresTunnelingDecoder: Boolean
+            ): MutableList<MediaCodecInfo> {
+                val baseList = MediaCodecSelector.DEFAULT.getDecoderInfos(
+                    mimeType,
+                    requiresSecureDecoder,
+                    requiresTunnelingDecoder
+                )
+                val pref = PlaybackRuntimeState.livePlaybackPrefs.value.decoderPreference
+                val filtered = when (pref) {
+                    PlayerDecoderPreference.HARDWARE -> baseList.filter { it.hardwareAccelerated || !it.softwareOnly }
+                    PlayerDecoderPreference.SOFTWARE -> baseList.filter { it.softwareOnly }
+                    PlayerDecoderPreference.AUTO -> baseList
+                }
+                return filtered.ifEmpty { baseList }.toMutableList()
+            }
+        }
+
         val renderersFactory = DefaultRenderersFactory(this)
             .setEnableDecoderFallback(true)
+            .setMediaCodecSelector(codecSelector)
 
         val audioAttributes = AudioAttributes.Builder()
             .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
@@ -158,16 +196,29 @@ class LivePlaybackService : MediaSessionService() {
             /* bandwidthFraction = */ 0.70f
         )
 
-        val trackSelector = DefaultTrackSelector(this, adaptiveTrackFactory).apply {
-            setParameters(
-                buildUponParameters()
-                    .setMaxVideoSize(budget.defaultMaxVideoWidth, budget.defaultMaxVideoHeight)
-                    .setForceHighestSupportedBitrate(budget.forceHighestBitrate)
-                    .setAllowVideoMixedMimeTypeAdaptiveness(true)
-                    .setAllowVideoNonSeamlessAdaptiveness(true)
-                    .build()
-            )
+        val trackParamsBuilder = DefaultTrackSelector(this, adaptiveTrackFactory)
+            .buildUponParameters()
+            .setMaxVideoSize(budget.defaultMaxVideoWidth, budget.defaultMaxVideoHeight)
+            .setForceHighestSupportedBitrate(budget.forceHighestBitrate)
+            .setAllowVideoMixedMimeTypeAdaptiveness(true)
+            .setAllowVideoNonSeamlessAdaptiveness(true)
+            .setAllowAudioMixedMimeTypeAdaptiveness(true)
+            .setAllowAudioMixedChannelCountAdaptiveness(true)
+            .setAllowAudioMixedSampleRateAdaptiveness(true)
+            .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !livePrefs.subtitlesEnabled)
+        livePrefs.preferredAudioLanguage.trim().takeIf { it.isNotEmpty() }?.let {
+            trackParamsBuilder.setPreferredAudioLanguage(it)
         }
+        val trackSelector = DefaultTrackSelector(this, adaptiveTrackFactory).apply {
+            setParameters(trackParamsBuilder.build())
+        }
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(false)
+            .setTsExtractorFlags(
+                DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+            )
 
         val initialPreference = VideoQualityPreference.AUTO
 
@@ -179,9 +230,9 @@ class LivePlaybackService : MediaSessionService() {
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_NETWORK)
             .setMediaSourceFactory(
-                DefaultMediaSourceFactory(dataSourceFactory)
+                DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
                     .setLoadErrorHandlingPolicy(loadErrorHandlingPolicy)
-                    .setLiveTargetOffsetMs(4_000)
+                    .setLiveTargetOffsetMs(4_500)
             )
             .setLivePlaybackSpeedControl(
                 DefaultLivePlaybackSpeedControl.Builder()

@@ -32,9 +32,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.LaunchedEffect
 import com.example.data.local.LocalCatalogStats
@@ -112,6 +114,7 @@ fun CountriesScreen(
             val matchesRegion = selectedRegion == "All" || c.region.equals(selectedRegion, ignoreCase = true)
             val matchesQuery = query.isBlank() ||
                 c.name.contains(query, ignoreCase = true) ||
+                c.effectiveBengaliName().contains(query, ignoreCase = true) ||
                 c.nativeName.contains(query, ignoreCase = true) ||
                 c.code.contains(query, ignoreCase = true) ||
                 c.region.contains(query, ignoreCase = true)
@@ -162,7 +165,7 @@ fun CountriesScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("countries_search_input"),
-                placeholder = { Text("Search all ${countries.size} countries or ISO code...") },
+                placeholder = { Text("Search all ${countries.size} countries (EN / বাংলা / ISO)...") },
                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                 trailingIcon = {
                     if (query.isNotEmpty()) {
@@ -264,16 +267,38 @@ fun CountriesScreen(
                                 modifier = Modifier.padding(14.dp),
                                 verticalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                Text(text = country.flagEmoji, style = MaterialTheme.typography.headlineMedium)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(text = country.flagEmoji, style = MaterialTheme.typography.headlineMedium)
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = ElectricBlue.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = country.code.uppercase(),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = ElectricBlue,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = country.name,
+                                    text = country.bilingualDisplayName(),
                                     style = MaterialTheme.typography.titleMedium,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = if (country.code == "IN") "Multi-Language Hub" else "Special Hub",
+                                    text = if (country.code == "IN") "Multi-Language Hub" else "বিশেষ বিভাগ",
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = ElectricBlue
+                                    color = ElectricBlue,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }

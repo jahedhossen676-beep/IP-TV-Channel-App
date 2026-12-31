@@ -17,18 +17,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Animation
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.Tv
-import androidx.compose.material.icons.filled.VideoLibrary
-import androidx.compose.material.icons.outlined.Animation
 import androidx.compose.material.icons.outlined.LiveTv
-import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.Tv
-import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -75,11 +69,8 @@ import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import com.example.R
 import com.example.data.model.Channel
-import com.example.data.model.EntertainmentContentType
 import com.example.data.model.UiState
-import com.example.data.model.VodPlaybackMode
 import com.example.data.model.toChannel
-import com.example.data.repository.FirestoreEntertainmentRepository
 import com.example.data.repository.IptvRepository
 import com.example.ui.components.EmptyStateView
 import com.example.ui.screens.admin.AdminDashboardScreen
@@ -87,21 +78,13 @@ import com.example.ui.screens.categories.CategoriesScreen
 import com.example.ui.screens.categories.CategoryDetailScreen
 import com.example.ui.screens.countries.CountriesScreen
 import com.example.ui.screens.countries.CountryDetailScreen
-import com.example.ui.screens.entertainment.AnimeScreen
-import com.example.ui.screens.entertainment.CartoonsScreen
-import com.example.ui.screens.entertainment.MediaDetailsScreen
-import com.example.ui.screens.entertainment.MoviesScreen
-import com.example.ui.screens.entertainment.TvSeriesScreen
-import com.example.ui.screens.entertainment.VodPlayerScreen
-import com.example.ui.screens.entertainment.WatchlistScreen
-import com.example.ui.screens.entertainment.WebSeriesScreen
 import com.example.ui.screens.explorer.GlobalExplorerScreen
 import com.example.ui.screens.favorites.FavoritesScreen
 import com.example.ui.screens.home.HomeScreen
-import com.example.ui.screens.media.MediaHubScreen
 import com.example.ui.screens.player.LivePlayerScreen
 import com.example.ui.screens.profile.ProfileScreen
 import com.example.ui.screens.profile.SettingsScreen
+import com.example.update.AutoUpdateUiState
 import com.example.ui.screens.qa.DeveloperDiagnosticsScreen
 import com.example.ui.screens.qa.DeviceQaScreen
 import com.example.ui.screens.search.SearchScreen
@@ -112,7 +95,6 @@ import com.example.ui.theme.ElectricBlue
 import com.example.ui.theme.ElectricBlueBright
 import com.example.ui.theme.LivePulseRed
 import com.example.ui.viewmodel.AdminViewModel
-import com.example.ui.viewmodel.EntertainmentViewModel
 import com.example.ui.viewmodel.IptvViewModel
 import com.google.firebase.Firebase
 import com.google.firebase.auth.FirebaseUser
@@ -131,32 +113,10 @@ object AppRoutes {
     const val DEV_DIAGNOSTICS = "dev_diagnostics"
     const val ADMIN = "admin"
     const val EXPLORER = "explorer"
-    const val MOVIES = "movies"
-    const val SERIES = "series"
-    const val WEB_SERIES = "web_series"
-    const val CARTOONS = "cartoons"
-    const val ANIME = "anime"
-    const val WATCHLIST = "watchlist"
-    const val OFFLINE_DOWNLOADS = "offline_downloads"
-    const val MEDIA_DETAIL = "media_detail/{mediaId}"
-    const val VOD_PLAYER = "vod_player/{mediaId}?episodeId={episodeId}&pos={pos}&mode={mode}&sourceUrl={sourceUrl}"
-    const val MEDIA_HUB = "media/{type}"
     const val COUNTRY_DETAIL = "country/{code}"
     const val CATEGORY_DETAIL = "category/{name}"
     const val PLAYER = "player/{channelId}"
 
-    fun mediaHub(type: String) = "media/${Uri.encode(type)}"
-    fun mediaDetail(mediaId: String) = "media_detail/${Uri.encode(mediaId)}"
-    fun vodPlayer(mediaId: String, episodeId: String = "", pos: Long = 0L) =
-        "vod_player/${Uri.encode(mediaId)}?episodeId=${Uri.encode(episodeId)}&pos=$pos"
-    fun vodPlayerWithMode(
-        mediaId: String,
-        episodeId: String = "",
-        pos: Long = 0L,
-        mode: VodPlaybackMode = VodPlaybackMode.FULL,
-        sourceUrl: String = ""
-    ): String =
-        "vod_player/${Uri.encode(mediaId)}?episodeId=${Uri.encode(episodeId)}&pos=$pos&mode=${mode.value}&sourceUrl=${Uri.encode(sourceUrl)}"
     fun countryDetail(code: String) = "country/${Uri.encode(code)}"
     fun categoryDetail(name: String) = "category/${Uri.encode(name)}"
     fun player(channelId: String) = "player/${Uri.encode(channelId)}"
@@ -176,6 +136,7 @@ fun IptvAppShell(
     viewModel: IptvViewModel,
     widthSizeClass: WindowWidthSizeClass,
     liveSyncVersion: Long = 0L,
+    updateUiState: AutoUpdateUiState = AutoUpdateUiState(),
     onCheckForUpdates: (() -> Unit)? = null
 ) {
     val navController = rememberNavController()
@@ -194,6 +155,7 @@ fun IptvAppShell(
     val language by viewModel.language.collectAsStateWithLifecycle()
     val backgroundPlayEnabled by viewModel.backgroundPlayEnabled.collectAsStateWithLifecycle()
     val preferredQuality by viewModel.preferredQuality.collectAsStateWithLifecycle()
+    val userSettings by viewModel.userSettings.collectAsStateWithLifecycle()
     val statusMessage by viewModel.statusMessage.collectAsStateWithLifecycle()
     val globalMetrics by viewModel.explorerController.globalMetrics.collectAsStateWithLifecycle()
     val countryStatsMap by viewModel.explorerController.countryStats.collectAsStateWithLifecycle()
@@ -208,46 +170,13 @@ fun IptvAppShell(
     val strings = remember(language) { stringsFor(language) }
     val snackbarHostState = remember { SnackbarHostState() }
 
-    val entertainmentViewModel: EntertainmentViewModel = viewModel(
-        key = "ent_${firebaseUser.uid}",
-        factory = viewModelFactory {
-            initializer {
-                val app = checkNotNull(this[APPLICATION_KEY])
-                val repo = runCatching {
-                    val dbId = app.getString(R.string.firestore_database_id)
-                    FirestoreEntertainmentRepository(FirebaseFirestore.getInstance(dbId))
-                }.getOrNull()
-                EntertainmentViewModel(
-                    repository = repo,
-                    currentUserId = firebaseUser.uid
-                )
-            }
-        }
-    )
-    val moviesState by entertainmentViewModel.moviesState.collectAsStateWithLifecycle()
-    val seriesState by entertainmentViewModel.seriesState.collectAsStateWithLifecycle()
-    val webSeriesState by entertainmentViewModel.webSeriesState.collectAsStateWithLifecycle()
-    val cartoonsState by entertainmentViewModel.cartoonsState.collectAsStateWithLifecycle()
-    val animeState by entertainmentViewModel.animeState.collectAsStateWithLifecycle()
-    val homeFeedsState by entertainmentViewModel.homeFeedsState.collectAsStateWithLifecycle()
-    val detailState by entertainmentViewModel.detailState.collectAsStateWithLifecycle()
-    val vodWatchlist by entertainmentViewModel.watchlist.collectAsStateWithLifecycle()
-    val vodProgress by entertainmentViewModel.playbackProgress.collectAsStateWithLifecycle()
-    val vodRecentlyViewed by entertainmentViewModel.recentlyViewed.collectAsStateWithLifecycle()
-    val liveCatalogMedia by entertainmentViewModel.liveCatalogMedia.collectAsStateWithLifecycle()
-    val entFeedback by entertainmentViewModel.feedback.collectAsStateWithLifecycle()
     val customLiveChannels by viewModel.customLiveChannels.collectAsStateWithLifecycle()
     val savedXtreamConnection by viewModel.savedXtreamConnection.collectAsStateWithLifecycle()
     val isImportingPlaylist by viewModel.isImportingPlaylist.collectAsStateWithLifecycle()
 
-    LaunchedEffect(Unit) {
-        entertainmentViewModel.ensureHomeFeedsLoaded()
-    }
-
     LaunchedEffect(liveSyncVersion) {
         if (liveSyncVersion > 0L) {
             viewModel.retryChannels()
-            entertainmentViewModel.refreshAll()
         }
     }
 
@@ -266,12 +195,6 @@ fun IptvAppShell(
         statusMessage?.let {
             snackbarHostState.showSnackbar(it)
             viewModel.clearStatusMessage()
-        }
-    }
-    LaunchedEffect(entFeedback) {
-        entFeedback?.let {
-            snackbarHostState.showSnackbar(it)
-            entertainmentViewModel.clearFeedback()
         }
     }
 
@@ -334,15 +257,20 @@ fun IptvAppShell(
 
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
-        contentWindowInsets = if (currentRoute == AppRoutes.PLAYER || currentRoute == AppRoutes.VOD_PLAYER) {
+        contentWindowInsets = if (currentRoute == AppRoutes.PLAYER) {
             WindowInsets(0, 0, 0, 0)
         } else {
             WindowInsets.safeDrawing
         },
         bottomBar = {
             if (showTopLevelNav && !useNavRail) {
+                val navBarBg = if (userSettings.themeMode == com.example.settings.AppThemeMode.CUSTOM) {
+                    androidx.compose.ui.graphics.Color(userSettings.customNavBarArgb.toInt())
+                } else {
+                    MaterialTheme.colorScheme.surface
+                }
                 NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface,
+                    containerColor = navBarBg,
                     contentColor = MaterialTheme.colorScheme.onSurface
                 ) {
                     topLevelTabs.forEach { tab ->
@@ -377,8 +305,13 @@ fun IptvAppShell(
                 .padding(innerPadding)
         ) {
             if (useNavRail) {
+                val navRailBg = if (userSettings.themeMode == com.example.settings.AppThemeMode.CUSTOM) {
+                    androidx.compose.ui.graphics.Color(userSettings.customNavBarArgb.toInt())
+                } else {
+                    MaterialTheme.colorScheme.surface
+                }
                 NavigationRail(
-                    containerColor = MaterialTheme.colorScheme.surface
+                    containerColor = navRailBg
                 ) {
                     topLevelTabs.forEach { tab ->
                         val selected = currentRoute == tab.route
@@ -429,301 +362,10 @@ fun IptvAppShell(
                             onRetry = viewModel::retryChannels,
                             globalServerTotal = maxOf(globalMetrics.totalRecords, localCatalogStats.totalChannels),
                             onOpenExplorer = { navigateTopLevel(AppRoutes.EXPLORER) },
-                            onOpenMediaHub = { type ->
-                                when (type.lowercase()) {
-                                    "live_tv" -> navigateTopLevel(AppRoutes.EXPLORER)
-                                    "movie" -> navigateTopLevel(AppRoutes.MOVIES)
-                                    "cartoon" -> navigateTopLevel(AppRoutes.CARTOONS)
-                                    "web_series" -> navigateTopLevel(AppRoutes.WEB_SERIES)
-                                    "series" -> navigateTopLevel(AppRoutes.SERIES)
-                                    "anime" -> navController.navigate(AppRoutes.ANIME)
-                                    else -> navController.navigate(AppRoutes.mediaHub(type))
-                                }
-                            },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onOpenVodPlayer = { mediaId, epId, pos -> navController.navigate(AppRoutes.vodPlayer(mediaId, epId, pos)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) },
-                            onOpenOfflineDownloads = { navController.navigate(AppRoutes.OFFLINE_DOWNLOADS) },
-                            vodWatchlist = vodWatchlist,
-                            vodProgress = vodProgress,
-                            vodMedia = liveCatalogMedia,
-                            vodHomeFeeds = homeFeedsState,
                             localCatalogStats = localCatalogStats,
                             isCatalogSeeding = isCatalogSeeding,
-                            cachedCatalogCounts = cachedCatalogCounts
-                        )
-                    }
-
-                    composable(AppRoutes.MOVIES) {
-                        MoviesScreen(
-                            state = moviesState,
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            homeFeeds = homeFeedsState,
-                            onBack = { navigateTopLevel(AppRoutes.HOME) },
-                            onEnsureLoaded = { entertainmentViewModel.ensureLoaded(EntertainmentContentType.MOVIE) },
-                            onUpdateFilter = { f -> entertainmentViewModel.updateFilter(EntertainmentContentType.MOVIE, f) },
-                            onLoadNextPage = { entertainmentViewModel.loadNextPage(EntertainmentContentType.MOVIE) },
-                            onRefresh = { entertainmentViewModel.refresh(EntertainmentContentType.MOVIE) },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) }
-                        )
-                    }
-
-                    composable(AppRoutes.WEB_SERIES) {
-                        WebSeriesScreen(
-                            state = webSeriesState,
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            homeFeeds = homeFeedsState,
-                            onBack = { navigateTopLevel(AppRoutes.HOME) },
-                            onEnsureLoaded = { entertainmentViewModel.ensureLoaded(EntertainmentContentType.WEB_SERIES) },
-                            onEnsureSectionFeeds = { entertainmentViewModel.ensureSectionFeedsLoaded(EntertainmentContentType.WEB_SERIES) },
-                            onUpdateFilter = { f -> entertainmentViewModel.updateFilter(EntertainmentContentType.WEB_SERIES, f) },
-                            onLoadNextPage = { entertainmentViewModel.loadNextPage(EntertainmentContentType.WEB_SERIES) },
-                            onRefresh = { entertainmentViewModel.refresh(EntertainmentContentType.WEB_SERIES) },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) }
-                        )
-                    }
-
-                    composable(AppRoutes.SERIES) {
-                        TvSeriesScreen(
-                            state = seriesState,
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            homeFeeds = homeFeedsState,
-                            onBack = { navigateTopLevel(AppRoutes.HOME) },
-                            onEnsureLoaded = { entertainmentViewModel.ensureLoaded(EntertainmentContentType.SERIES) },
-                            onUpdateFilter = { f -> entertainmentViewModel.updateFilter(EntertainmentContentType.SERIES, f) },
-                            onLoadNextPage = { entertainmentViewModel.loadNextPage(EntertainmentContentType.SERIES) },
-                            onRefresh = { entertainmentViewModel.refresh(EntertainmentContentType.SERIES) },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) }
-                        )
-                    }
-
-                    composable(AppRoutes.CARTOONS) {
-                        CartoonsScreen(
-                            state = cartoonsState,
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            homeFeeds = homeFeedsState,
-                            onBack = { navigateTopLevel(AppRoutes.HOME) },
-                            onEnsureLoaded = { entertainmentViewModel.ensureLoaded(EntertainmentContentType.CARTOON) },
-                            onEnsureSectionFeeds = { entertainmentViewModel.ensureSectionFeedsLoaded(EntertainmentContentType.CARTOON) },
-                            onUpdateFilter = { f -> entertainmentViewModel.updateFilter(EntertainmentContentType.CARTOON, f) },
-                            onLoadNextPage = { entertainmentViewModel.loadNextPage(EntertainmentContentType.CARTOON) },
-                            onRefresh = { entertainmentViewModel.refresh(EntertainmentContentType.CARTOON) },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) }
-                        )
-                    }
-
-                    composable(AppRoutes.ANIME) {
-                        AnimeScreen(
-                            state = animeState,
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            homeFeeds = homeFeedsState,
-                            onBack = { navController.popBackStack() },
-                            onEnsureLoaded = { entertainmentViewModel.ensureLoaded(EntertainmentContentType.ANIME) },
-                            onUpdateFilter = { f -> entertainmentViewModel.updateFilter(EntertainmentContentType.ANIME, f) },
-                            onLoadNextPage = { entertainmentViewModel.loadNextPage(EntertainmentContentType.ANIME) },
-                            onRefresh = { entertainmentViewModel.refresh(EntertainmentContentType.ANIME) },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onOpenWatchlist = { navController.navigate(AppRoutes.WATCHLIST) }
-                        )
-                    }
-
-                    composable(AppRoutes.WATCHLIST) {
-                        WatchlistScreen(
-                            watchlist = vodWatchlist,
-                            continueWatching = vodProgress,
-                            recentlyViewed = vodRecentlyViewed,
-                            onBack = { navController.popBackStack() },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) },
-                            onResumeVod = { p -> navController.navigate(AppRoutes.vodPlayer(p.mediaId, p.episodeId, p.positionMs)) },
-                            onClearRecentlyViewed = entertainmentViewModel::clearRecentlyViewed
-                        )
-                    }
-
-                    composable(AppRoutes.OFFLINE_DOWNLOADS) {
-                        val ctx = androidx.compose.ui.platform.LocalContext.current
-                        val dlMgr = remember(ctx) { com.example.data.download.OfflineDownloadManager.getInstance(ctx) }
-                        com.example.ui.screens.download.OfflineLibraryScreen(
-                            downloadManager = dlMgr,
-                            onBack = { navController.popBackStack() },
-                            onPlayOfflineItem = { item ->
-                                navController.navigate(AppRoutes.vodPlayer(item.mediaId, item.episodeId, 0L))
-                            }
-                        )
-                    }
-
-                    composable(
-                        route = AppRoutes.MEDIA_DETAIL,
-                        arguments = listOf(navArgument("mediaId") { type = NavType.StringType })
-                    ) { entry ->
-                        val mediaId = Uri.decode(entry.arguments?.getString("mediaId") ?: "")
-                        val inWatchlist = remember(vodWatchlist, mediaId) {
-                            vodWatchlist.any { it.mediaId == mediaId }
-                        }
-                        MediaDetailsScreen(
-                            mediaId = mediaId,
-                            state = detailState,
-                            isInWatchlist = inWatchlist,
-                            progressList = vodProgress,
-                            onBack = { navController.popBackStack() },
-                            onLoadDetail = entertainmentViewModel::openMediaDetail,
-                            onToggleWatchlist = entertainmentViewModel::toggleWatchlist,
-                            onPlayMovie = { item, pos, mode, sourceUrl ->
-                                navController.navigate(
-                                    AppRoutes.vodPlayerWithMode(item.id, "", pos, mode, sourceUrl)
-                                )
-                            },
-                            onPlayEpisode = { item, ep, pos, sourceUrl ->
-                                navController.navigate(
-                                    AppRoutes.vodPlayerWithMode(item.id, ep.id, pos, VodPlaybackMode.FULL, sourceUrl)
-                                )
-                            },
-                            onOpenRelated = { relatedId -> navController.navigate(AppRoutes.mediaDetail(relatedId)) },
-                            onSelectSeason = entertainmentViewModel::selectTmdbSeason,
-                            onFindFreeVideos = { media ->
-                                val targetType = EntertainmentContentType.fromRaw(media.contentType)
-                                    .takeIf { it != EntertainmentContentType.LIVE_TV }
-                                    ?: EntertainmentContentType.MOVIE
-                                entertainmentViewModel.updateFilter(
-                                    targetType,
-                                    com.example.data.model.MediaFilter(
-                                        playableOnly = true,
-                                        sortOption = com.example.data.model.MediaSortOption.POPULAR
-                                    ),
-                                    debounceMs = 0L
-                                )
-                                when (targetType) {
-                                    EntertainmentContentType.CARTOON -> navigateTopLevel(AppRoutes.CARTOONS)
-                                    EntertainmentContentType.WEB_SERIES -> navigateTopLevel(AppRoutes.WEB_SERIES)
-                                    EntertainmentContentType.SERIES -> navigateTopLevel(AppRoutes.SERIES)
-                                    EntertainmentContentType.ANIME -> navController.navigate(AppRoutes.ANIME)
-                                    else -> navigateTopLevel(AppRoutes.MOVIES)
-                                }
-                            }
-                        )
-                    }
-
-                    composable(
-                        route = AppRoutes.VOD_PLAYER,
-                        arguments = listOf(
-                            navArgument("mediaId") { type = NavType.StringType },
-                            navArgument("episodeId") { type = NavType.StringType; defaultValue = "" },
-                            navArgument("pos") { type = NavType.LongType; defaultValue = 0L },
-                            navArgument("mode") { type = NavType.StringType; defaultValue = VodPlaybackMode.FULL.value },
-                            navArgument("sourceUrl") { type = NavType.StringType; defaultValue = "" }
-                        )
-                    ) { entry ->
-                        val mediaId = Uri.decode(entry.arguments?.getString("mediaId") ?: "")
-                        val episodeId = Uri.decode(entry.arguments?.getString("episodeId") ?: "")
-                        val initialPos = entry.arguments?.getLong("pos") ?: 0L
-                        val playbackMode = VodPlaybackMode.fromRaw(entry.arguments?.getString("mode"))
-                        val initialSourceUrl = Uri.decode(entry.arguments?.getString("sourceUrl") ?: "")
-
-                        LaunchedEffect(mediaId) {
-                            if (detailState.mediaId != mediaId || (detailState.item == null && !detailState.isLoading)) {
-                                entertainmentViewModel.openMediaDetail(mediaId)
-                            }
-                        }
-
-                        val mediaItem = detailState.item?.takeIf { it.id == mediaId }
-                        val episode = if (episodeId.isNotBlank()) {
-                            detailState.episodes.firstOrNull { it.id == episodeId }
-                        } else null
-                        val savedPos = remember(mediaId, episodeId, vodProgress, initialPos, playbackMode) {
-                            if (playbackMode == VodPlaybackMode.TRAILER) 0L
-                            else if (initialPos > 0L) initialPos
-                            else entertainmentViewModel.progressFor(mediaId, episodeId)?.positionMs ?: 0L
-                        }
-
-                        when {
-                            detailState.isLoading && mediaItem == null -> {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    CircularProgressIndicator(color = ElectricBlue)
-                                }
-                            }
-                            mediaItem != null -> {
-                                VodPlayerScreen(
-                                    mediaItem = mediaItem,
-                                    episode = episode,
-                                    allEpisodes = detailState.episodes,
-                                    initialPositionMs = savedPos,
-                                    playbackMode = playbackMode,
-                                    initialSourceUrl = initialSourceUrl,
-                                    onSwitchToTrailer = {
-                                        navController.navigate(
-                                            AppRoutes.vodPlayerWithMode(mediaItem.id, episode?.id.orEmpty(), 0L, VodPlaybackMode.TRAILER, "")
-                                        ) {
-                                            popUpTo(AppRoutes.VOD_PLAYER) { inclusive = true }
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    onBack = { navController.popBackStack() },
-                                    onSelectEpisode = { nextEp ->
-                                        val nextPos = entertainmentViewModel.progressFor(mediaItem.id, nextEp.id)?.positionMs ?: 0L
-                                        navController.navigate(
-                                            AppRoutes.vodPlayerWithMode(mediaItem.id, nextEp.id, nextPos, VodPlaybackMode.FULL, "")
-                                        ) {
-                                            popUpTo(AppRoutes.VOD_PLAYER) { inclusive = true }
-                                            launchSingleTop = true
-                                        }
-                                    },
-                                    onSaveProgress = { posMs, durMs, activeUrl ->
-                                        entertainmentViewModel.saveProgress(
-                                            mediaId = mediaItem.id,
-                                            contentType = mediaItem.contentType,
-                                            title = mediaItem.displayTitle,
-                                            posterUrl = mediaItem.posterUrl,
-                                            playbackUrl = activeUrl,
-                                            episode = episode,
-                                            positionMs = posMs,
-                                            durationMs = durMs,
-                                            playbackMode = playbackMode
-                                        )
-                                    }
-                                )
-                            }
-                            else -> {
-                                EmptyStateView(
-                                    title = "Playback Unavailable",
-                                    subtitle = detailState.errorMessage ?: "This title could not be loaded.",
-                                    actionLabel = "Go Back",
-                                    onAction = { navController.popBackStack() }
-                                )
-                            }
-                        }
-                    }
-
-                    composable(
-                        route = AppRoutes.MEDIA_HUB,
-                        arguments = listOf(navArgument("type") { type = NavType.StringType })
-                    ) { entry ->
-                        val type = Uri.decode(entry.arguments?.getString("type") ?: "movie")
-                        MediaHubScreen(
-                            initialType = type,
-                            allChannels = allChannels,
-                            countries = countries,
-                            favoriteIds = favoriteIds,
-                            globalServerTotal = globalMetrics.totalRecords,
-                            onBack = { navController.popBackStack() },
-                            onPlayChannel = ::playChannel,
-                            onToggleFavorite = viewModel::toggleFavorite,
-                            onOpenGlobalExplorer = { navController.navigate(AppRoutes.EXPLORER) }
+                            cachedCatalogCounts = cachedCatalogCounts,
+                            userSettings = userSettings
                         )
                     }
 
@@ -828,8 +470,7 @@ fun IptvAppShell(
                             explorerState = searchExplorerState,
                             onUpdateFilter = { filter -> viewModel.explorerController.updateSearchFilter(filter) },
                             onLoadNextPage = { viewModel.explorerController.loadNextSearchPage() },
-                            onRefresh = { viewModel.explorerController.refreshSearch() },
-                            onOpenMediaDetail = { id -> navController.navigate(AppRoutes.mediaDetail(id)) }
+                            onRefresh = { viewModel.explorerController.refreshSearch() }
                         )
                     }
 
@@ -993,25 +634,59 @@ fun IptvAppShell(
                             onToggleBackgroundPlay = viewModel::setBackgroundPlay,
                             onSelectPreferredQuality = viewModel::setPreferredQuality,
                             onBack = { navController.popBackStack() },
-                            onOpenDeviceQa = { navController.navigate(AppRoutes.DEVICE_QA) },
-                            onOpenDeveloperDiagnostics = { navController.navigate(AppRoutes.DEV_DIAGNOSTICS) },
-                            onCheckForUpdates = onCheckForUpdates
+                            onOpenDeviceQa = if (isAdmin) {
+                                { navController.navigate(AppRoutes.DEVICE_QA) }
+                            } else {
+                                null
+                            },
+                            onOpenDeveloperDiagnostics = if (isAdmin) {
+                                { navController.navigate(AppRoutes.DEV_DIAGNOSTICS) }
+                            } else {
+                                null
+                            },
+                            onCheckForUpdates = onCheckForUpdates,
+                            updateUiState = updateUiState,
+                            userSettings = userSettings,
+                            onUpdateUserSettings = viewModel::updateUserSettings,
+                            onResetAppearance = viewModel::resetAppearanceSettings,
+                            onResetAllPreferences = viewModel::resetAllSafePreferences,
+                            accountSummary = com.example.settings.SettingsAccountSummary(
+                                isGuest = false,
+                                displayName = userProfile?.displayName?.takeIf { it.isNotBlank() }
+                                    ?: firebaseUser.displayName?.takeIf { it.isNotBlank() }
+                                    ?: "Signed-In Member",
+                                email = firebaseUser.email.orEmpty(),
+                                roleLabel = if (isAdmin) "Administrator" else "Verified Member"
+                            ),
+                            onLogoutOrSignIn = {
+                                viewModel.clearAdminCacheOnSignOut()
+                                runCatching { Firebase.auth.signOut() }
+                            },
+                            localCatalogStats = localCatalogStats
                         )
                     }
 
                     composable(AppRoutes.DEVICE_QA) {
-                        DeviceQaScreen(
-                            channels = allChannels,
-                            onBack = { navController.popBackStack() },
-                            onPlayChannel = ::playChannel
-                        )
+                        if (isAdmin) {
+                            DeviceQaScreen(
+                                channels = allChannels,
+                                onBack = { navController.popBackStack() },
+                                onPlayChannel = ::playChannel
+                            )
+                        } else {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
                     }
 
                     composable(AppRoutes.DEV_DIAGNOSTICS) {
-                        DeveloperDiagnosticsScreen(
-                            allChannels = allChannels,
-                            onBack = { navController.popBackStack() }
-                        )
+                        if (isAdmin) {
+                            DeveloperDiagnosticsScreen(
+                                allChannels = allChannels,
+                                onBack = { navController.popBackStack() }
+                            )
+                        } else {
+                            LaunchedEffect(Unit) { navController.popBackStack() }
+                        }
                     }
 
                     composable(AppRoutes.ADMIN) {
@@ -1030,9 +705,12 @@ fun IptvAppShell(
                                             repository = IptvRepository(db),
                                             adminUserId = firebaseUser.uid,
                                             bundledCatalogLoader = {
-                                                com.example.data.seed.BundledCatalogAssetLoader.loadGlobalCatalog(app, maxTotal = Int.MAX_VALUE)
+                                                com.example.data.seed.BundledCatalogAssetLoader.loadFullCombinedCatalog(app)
                                             },
-                                            localCatalogRepository = localRepo
+                                            localCatalogRepository = localRepo,
+                                            localSeedRunner = {
+                                                localRepo.ensureBundledCatalogSeeded(app)
+                                            }
                                         )
                                     }
                                 }
@@ -1043,8 +721,7 @@ fun IptvAppShell(
                                     .firstOrNull { !it.email.isNullOrBlank() }?.email
                                     ?: firebaseUser.email?.takeIf { it.isNotBlank() }
                                     ?: IptvRepository.BOOTSTRAP_ADMIN_EMAIL,
-                                onBack = { navController.popBackStack() },
-                                entertainmentViewModel = entertainmentViewModel
+                                onBack = { navController.popBackStack() }
                             )
                         } else {
                             EmptyStateView(

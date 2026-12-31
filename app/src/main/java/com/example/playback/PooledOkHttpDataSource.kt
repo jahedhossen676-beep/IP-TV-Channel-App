@@ -2,6 +2,7 @@ package com.example.playback
 
 import android.net.Uri
 import androidx.annotation.OptIn
+import androidx.core.net.toUri
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.util.UnstableApi
@@ -34,6 +35,7 @@ object StreamingHttpPool {
     const val CONNECT_TIMEOUT_MS = 5_500L
     const val READ_TIMEOUT_MS = 8_000L
     const val WRITE_TIMEOUT_MS = 8_000L
+    const val MAX_ERROR_BODY_BYTES = 4_096
 
     val client: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -109,7 +111,7 @@ class PooledOkHttpDataSource(
         response?.headers?.toMultimap() ?: emptyMap()
 
     override fun getUri(): Uri? =
-        response?.request?.url?.toString()?.let { Uri.parse(it) } ?: dataSpec?.uri
+        response?.request?.url?.toString()?.toUri() ?: dataSpec?.uri
 
     override fun open(dataSpec: DataSpec): Long {
         this.dataSpec = dataSpec
@@ -134,8 +136,9 @@ class PooledOkHttpDataSource(
         val responseCode = executedResponse.code
         if (!executedResponse.isSuccessful) {
             val headers = executedResponse.headers.toMultimap()
-            val errorBodyBytes = runCatching { responseByteStream?.readBytes() ?: ByteArray(0) }
-                .getOrElse { ByteArray(0) }
+            val errorBodyBytes = runCatching {
+                readBoundedBytes(responseByteStream, StreamingHttpPool.MAX_ERROR_BODY_BYTES)
+            }.getOrElse { ByteArray(0) }
             closeConnectionQuietly()
             throw HttpDataSource.InvalidResponseCodeException(
                 responseCode,
@@ -202,16 +205,25 @@ class PooledOkHttpDataSource(
     private fun makeRequest(dataSpec: DataSpec): Request {
         val builder = Request.Builder().url(dataSpec.uri.toString())
 
-        val mergedHeaders = LinkedHashMap<String, String>()
-        defaultRequestProperties?.snapshot?.let { mergedHeaders.putAll(it) }
-        mergedHeaders.putAll(requestProperties.snapshot)
-        mergedHeaders.putAll(dataSpec.httpRequestHeaders)
+        val mergedByLower = LinkedHashMap<String, Pair<String, String>>()
+        fun putCaseInsensitive(map: Map<String, String>) {
+            map.forEach { (k, v) ->
+                val cleanKey = k.trim()
+                val cleanVal = v.replace("\r", "").replace("\n", "").trim()
+                if (cleanKey.isNotEmpty() && cleanVal.isNotEmpty()) {
+                    mergedByLower[cleanKey.lowercase()] = cleanKey to cleanVal
+                }
+            }
+        }
+        defaultRequestProperties?.snapshot?.let { putCaseInsensitive(it) }
+        putCaseInsensitive(requestProperties.snapshot)
+        putCaseInsensitive(dataSpec.httpRequestHeaders)
 
-        mergedHeaders.forEach { (key, value) ->
+        mergedByLower.values.forEach { (key, value) ->
             builder.header(key, value)
         }
-        if (mergedHeaders.keys.none { it.equals("User-Agent", ignoreCase = true) } && !userAgent.isNullOrBlank()) {
-            builder.header("User-Agent", userAgent)
+        if (!mergedByLower.containsKey("user-agent") && !userAgent.isNullOrBlank()) {
+            builder.header("User-Agent", userAgent.replace("\r", "").replace("\n", "").trim())
         }
 
         val rangeHeader = HttpUtil.buildRangeRequestHeader(dataSpec.position, dataSpec.length)
@@ -219,7 +231,7 @@ class PooledOkHttpDataSource(
             builder.header("Range", rangeHeader)
         }
         if (!dataSpec.isFlagSet(DataSpec.FLAG_ALLOW_GZIP) &&
-            mergedHeaders.keys.none { it.equals("Accept-Encoding", ignoreCase = true) }
+            !mergedByLower.containsKey("accept-encoding")
         ) {
             builder.header("Accept-Encoding", "identity")
         }
@@ -281,6 +293,18 @@ class PooledOkHttpDataSource(
         bytesRead += read
         bytesTransferred(read)
         return read
+    }
+
+    private fun readBoundedBytes(stream: InputStream?, maxBytes: Int): ByteArray {
+        if (stream == null || maxBytes <= 0) return ByteArray(0)
+        val out = ByteArray(maxBytes)
+        var total = 0
+        while (total < maxBytes) {
+            val read = stream.read(out, total, maxBytes - total)
+            if (read == -1) break
+            total += read
+        }
+        return if (total == maxBytes) out else out.copyOf(total)
     }
 
     private fun closeConnectionQuietly() {

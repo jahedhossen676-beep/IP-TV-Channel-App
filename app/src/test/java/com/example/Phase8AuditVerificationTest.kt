@@ -4,10 +4,6 @@ import com.example.data.local.ChannelCatalogDatabase
 import com.example.data.local.LocalChannelCatalogRepository
 import com.example.data.model.Channel
 import com.example.data.model.ChannelStatus
-import com.example.data.model.ContentAvailabilityStatus
-import com.example.data.model.EntertainmentContentType
-import com.example.data.model.EntertainmentDomainHelpers
-import com.example.data.network.InternetArchiveVodService
 import com.example.data.preferences.AppPreferences
 import com.example.data.repository.IptvRepository
 import com.example.data.seed.BundledCatalogAssetLoader
@@ -100,82 +96,6 @@ class Phase8AuditVerificationTest {
         prefs.clearCachedAdminUid()
         assertEquals("", prefs.cachedAdminUidFlow.first())
         assertEquals(0L, prefs.cachedAdminVerifiedAtMsFlow.first())
-    }
-
-    @Test
-    fun `archive parser rejects dark, access-restricted, restricted license, and unsafe items`() {
-        val searchJson = """
-            {
-              "response": {
-                "numFound": 2,
-                "docs": [
-                  {
-                    "identifier": "restricted_doc",
-                    "title": "All Rights Film",
-                    "licenseurl": "https://rightsstatements.org/page/InC/1.0/",
-                    "year": "1960"
-                  },
-                  {
-                    "identifier": "open_doc",
-                    "title": "Open Classic",
-                    "licenseurl": "https://creativecommons.org/publicdomain/mark/1.0/",
-                    "year": "1955"
-                  }
-                ]
-              }
-            }
-        """.trimIndent()
-        val parsedSearch = InternetArchiveVodService.parseSearchResponseJson(
-            json = searchJson,
-            contentType = EntertainmentContentType.MOVIE,
-            page = 1,
-            rows = 20
-        )
-        assertEquals(listOf("ia_open_doc"), parsedSearch.items.map { it.id })
-
-        val darkMeta = """
-            {
-              "is_dark": true,
-              "metadata": {"title": "Darkened Film"},
-              "files": [{"name": "film.mp4", "format": "h.264", "size": "50000000"}]
-            }
-        """.trimIndent()
-        val darkResult = InternetArchiveVodService.parseMetadataFilesToPlayable(
-            identifier = "dark_film",
-            json = darkMeta,
-            contentType = EntertainmentContentType.MOVIE
-        )
-        assertEquals(ContentAvailabilityStatus.SOURCE_MISSING, EntertainmentDomainHelpers.computeAvailability(darkResult.item!!))
-        assertEquals("", darkResult.item.authorizedPlaybackSource)
-        assertNotNull(darkResult.errorMessage)
-
-        val restrictedMeta = """
-            {
-              "metadata": {"title": "Restricted Film", "access-restricted-item": "true"},
-              "files": [{"name": "film.mp4", "format": "h.264", "size": "50000000"}]
-            }
-        """.trimIndent()
-        val restrictedResult = InternetArchiveVodService.parseMetadataFilesToPlayable(
-            identifier = "restricted_film",
-            json = restrictedMeta,
-            contentType = EntertainmentContentType.MOVIE
-        )
-        assertEquals(ContentAvailabilityStatus.SOURCE_MISSING, EntertainmentDomainHelpers.computeAvailability(restrictedResult.item!!))
-        assertEquals("", restrictedResult.item.authorizedPlaybackSource)
-
-        val unsafeMeta = """
-            {
-              "metadata": {"title": "Sex Exploitation Movie", "subject": ["adult"]},
-              "files": [{"name": "film.mp4", "format": "h.264", "size": "50000000"}]
-            }
-        """.trimIndent()
-        val unsafeResult = InternetArchiveVodService.parseMetadataFilesToPlayable(
-            identifier = "unsafe_film",
-            json = unsafeMeta,
-            contentType = EntertainmentContentType.MOVIE
-        )
-        assertEquals(ContentAvailabilityStatus.SOURCE_MISSING, EntertainmentDomainHelpers.computeAvailability(unsafeResult.item!!))
-        assertEquals("", unsafeResult.item.authorizedPlaybackSource)
     }
 
     @Test

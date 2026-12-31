@@ -33,6 +33,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -41,6 +42,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.ConcurrentHashMap
 
 data class ChannelPage(
     val items: List<Channel>,
@@ -62,18 +64,21 @@ class IptvRepository(
         const val BOOTSTRAP_ADMIN_EMAIL = "jahedhossen676@gmail.com"
         private const val BATCH_CHUNK_SIZE = 400
         private const val ID_LOOKUP_CHUNK_SIZE = 30
-        const val DEFAULT_REALTIME_WINDOW = 250L
-        const val METRICS_CACHE_TTL_MS = 10L * 60L * 1000L
+        const val DEFAULT_REALTIME_WINDOW = 60L
+        const val METRICS_CACHE_TTL_MS = 60L * 60L * 1000L
+        const val COUNTRY_STATS_CACHE_TTL_MS = 15L * 60L * 1000L
         private val EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")
 
         @Volatile
         private var cachedMetrics: CatalogMetrics? = null
         @Volatile
         private var cachedMetricsAtMs: Long = 0L
+        private val countryStatsCache = ConcurrentHashMap<String, Pair<CountryChannelStats, Long>>()
 
         fun invalidateMetricsCache() {
             cachedMetrics = null
             cachedMetricsAtMs = 0L
+            countryStatsCache.clear()
         }
 
         fun normalizeEmailLower(raw: String): String = raw.trim().lowercase()
@@ -161,6 +166,7 @@ class IptvRepository(
                 .limit(limitCount.coerceIn(1L, 5000L))
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:channels_public")
                     snapshot.toObjects(Channel::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, "channels", uid) }
@@ -179,6 +185,7 @@ class IptvRepository(
                 .limit(300L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:countries")
                     snapshot.toObjects(Country::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedBy { it.displayOrder }
                 }
@@ -198,6 +205,7 @@ class IptvRepository(
                 .limit(100L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:categories")
                     snapshot.toObjects(Category::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedBy { it.displayOrder }
                 }
@@ -207,65 +215,77 @@ class IptvRepository(
 
     // --- Scalable Server Aggregations & Cursor Pagination (500,000+ records) ---
 
+    suspend fun probeSingleChannelReachability(): Result<Unit> = try {
+        requireUserId()
+        val snap = db.collection("channels")
+            .limit(1L)
+            .get(Source.SERVER)
+            .await()
+        FirestoreQuotaGuard.recordReads(snap.size().coerceAtLeast(1), "probe_connectivity")
+        Result.success(Unit)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        handleFirestoreError(e, OperationType.GET, "channels_probe")
+        Result.failure(e)
+    }
+
     suspend fun fetchCatalogMetrics(forceRefresh: Boolean = false): CatalogMetrics {
         val now = System.currentTimeMillis()
-        val cached = cachedMetrics
-        if (!forceRefresh && cached != null && (now - cachedMetricsAtMs) < METRICS_CACHE_TTL_MS) {
-            return cached
+        var cached = cachedMetrics
+        var cachedAt = cachedMetricsAtMs
+        if (cached == null) {
+            FirestoreQuotaGuard.loadPersistedCatalogMetrics()?.let { (persisted, savedAt) ->
+                cached = persisted
+                cachedAt = savedAt
+                cachedMetrics = persisted
+                cachedMetricsAtMs = savedAt
+            }
+        }
+        if (!forceRefresh && cached != null && (now - cachedAt) < METRICS_CACHE_TTL_MS) {
+            FirestoreQuotaGuard.recordCacheHit("catalog_metrics_cache")
+            return cached!!
         }
         if (FirestoreQuotaGuard.isPaused()) {
+            FirestoreQuotaGuard.recordCacheHit("catalog_metrics_offline")
             return cached ?: CatalogMetrics(fromServerAggregation = false)
         }
         return try {
             requireUserId()
             val channelsCol = db.collection("channels")
-            val total = channelsCol.count().get(AggregateSource.SERVER).await().count
-            val active = channelsCol.whereEqualTo("status", ChannelStatus.ACTIVE.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val pending = channelsCol.whereEqualTo("status", ChannelStatus.PENDING_STREAM.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val broken = channelsCol.whereEqualTo("status", ChannelStatus.BROKEN.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val authRequired = channelsCol.whereEqualTo("status", ChannelStatus.AUTH_REQUIRED.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val invalidUrl = channelsCol.whereEqualTo("status", ChannelStatus.INVALID_URL.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val disabled = channelsCol.whereEqualTo("status", ChannelStatus.DISABLED.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val countriesCount = db.collection("countries").count().get(AggregateSource.SERVER).await().count
-            val categoriesCount = db.collection("categories").count().get(AggregateSource.SERVER).await().count
-            val verifiedStrict = runCatching {
-                channelsCol
-                    .whereEqualTo("status", ChannelStatus.ACTIVE.value)
-                    .whereEqualTo("streamVerified", true)
+            // Use only 2 core server aggregations instead of 11 to preserve free-tier daily quota;
+            // Room SQLite provides exact granular breakdowns across all 30,000+ channels locally.
+            val total = FirestoreBackoff.withExponentialBackoff("count:channels_total") {
+                channelsCol.count().get(AggregateSource.SERVER).await().count
+            }
+            val active = FirestoreBackoff.withExponentialBackoff("count:channels_active") {
+                channelsCol.whereEqualTo("status", ChannelStatus.ACTIVE.value)
                     .count().get(AggregateSource.SERVER).await().count
-            }.getOrDefault(0L)
-            val metadataOnly = runCatching {
-                channelsCol
-                    .whereEqualTo("healthStatus", "metadata_only")
-                    .count().get(AggregateSource.SERVER).await().count
-            }.getOrDefault(0L)
-            FirestoreQuotaGuard.recordReads(11, "catalog_metrics_aggregation")
+            }
+            FirestoreQuotaGuard.recordReads(2, "catalog_metrics_aggregation")
+            val unverifiedEst = (total - active).coerceAtLeast(0L)
             val fresh = CatalogMetrics(
                 totalRecords = total,
                 verifiedLiveStreams = active,
-                unverifiedChannels = pending,
-                brokenChannels = broken,
-                authRequiredChannels = authRequired,
-                invalidUrlChannels = invalidUrl,
-                disabledChannels = disabled,
+                unverifiedChannels = unverifiedEst,
+                brokenChannels = cached?.brokenChannels ?: 0L,
+                authRequiredChannels = cached?.authRequiredChannels ?: 0L,
+                invalidUrlChannels = cached?.invalidUrlChannels ?: 0L,
+                disabledChannels = cached?.disabledChannels ?: 0L,
                 freeChannels = active,
-                paidChannels = authRequired,
-                directoryOnlyChannels = pending,
-                offlineChannels = broken + invalidUrl,
-                totalCountries = countriesCount,
-                totalCategories = categoriesCount,
-                verifiedWorkingStrictCount = verifiedStrict,
-                metadataOnlyCount = metadataOnly,
+                paidChannels = cached?.paidChannels ?: 0L,
+                directoryOnlyChannels = cached?.directoryOnlyChannels ?: unverifiedEst,
+                offlineChannels = cached?.offlineChannels ?: 0L,
+                totalCountries = WorldCountriesCatalog.allCountries.size.toLong(),
+                totalCategories = CatalogSeeder.defaultCategories.size.toLong(),
+                verifiedWorkingStrictCount = cached?.verifiedWorkingStrictCount ?: 0L,
+                metadataOnlyCount = cached?.metadataOnlyCount ?: 0L,
                 fromServerAggregation = true
             )
             cachedMetrics = fresh
             cachedMetricsAtMs = System.currentTimeMillis()
+            FirestoreQuotaGuard.savePersistedCatalogMetrics(fresh, cachedMetricsAtMs)
+            FirestoreQuotaGuard.markCloudSyncCompleted(cachedMetricsAtMs)
             fresh
         } catch (e: CancellationException) {
             throw e
@@ -529,10 +549,13 @@ class IptvRepository(
 
     suspend fun fetchChannelById(channelId: String): Channel? {
         val cleanId = sanitizeId(channelId)
-        if (cleanId.isBlank()) return null
+        if (cleanId.isBlank() || FirestoreQuotaGuard.isPaused()) return null
         return try {
             requireUserId()
-            val doc = db.collection("channels").document(cleanId).get().await()
+            val doc = FirestoreBackoff.withExponentialBackoff("get:channels/$cleanId") {
+                db.collection("channels").document(cleanId).get().await()
+            }
+            FirestoreQuotaGuard.recordReads(1, "get:channels/$cleanId")
             if (doc.exists()) {
                 doc.toObject(Channel::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
             } else {
@@ -579,32 +602,42 @@ class IptvRepository(
 
     suspend fun fetchCountryChannelStats(countryCode: String): CountryChannelStats {
         val cc = BulkCatalogParser.normalizeCountryCode(countryCode)
+        val now = System.currentTimeMillis()
+        val cached = countryStatsCache[cc]
+        if (cached != null && (now - cached.second) < COUNTRY_STATS_CACHE_TTL_MS) {
+            FirestoreQuotaGuard.recordCacheHit("country_stats:$cc")
+            return cached.first
+        }
+        if (FirestoreQuotaGuard.isPaused()) {
+            return cached?.first ?: CountryChannelStats(countryCode = cc, fromServerAggregation = false)
+        }
         return try {
             requireUserId()
             val col = db.collection("channels").whereEqualTo("countryCode", cc)
-            val total = col.count().get(AggregateSource.SERVER).await().count
-            val verified = runCatching {
-                col.whereEqualTo("status", ChannelStatus.ACTIVE.value)
-                    .whereEqualTo("streamVerified", true)
-                    .count().get(AggregateSource.SERVER).await().count
-            }.getOrDefault(0L)
-            val metadataOnly = runCatching {
-                col.whereEqualTo("healthStatus", "metadata_only")
-                    .count().get(AggregateSource.SERVER).await().count
-            }.getOrDefault(0L)
-            val pending = (total - verified - metadataOnly).coerceAtLeast(0L)
-            CountryChannelStats(
+            val total = FirestoreBackoff.withExponentialBackoff("count:country_$cc") {
+                col.count().get(AggregateSource.SERVER).await().count
+            }
+            FirestoreQuotaGuard.recordReads(1, "country_stats:$cc")
+            val stats = CountryChannelStats(
                 countryCode = cc,
                 totalCount = total,
-                verifiedWorkingCount = verified,
-                pendingVerificationCount = pending,
-                metadataOnlyCount = metadataOnly,
+                verifiedWorkingCount = 0L,
+                pendingVerificationCount = total,
+                metadataOnlyCount = 0L,
                 fromServerAggregation = true
             )
+            countryStatsCache[cc] = stats to System.currentTimeMillis()
+            stats
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            CountryChannelStats(countryCode = cc, fromServerAggregation = false)
+        } catch (e: Exception) {
+            if (FirestoreQuotaGuard.isQuotaExceededError(e)) {
+                FirestoreQuotaGuard.tripQuotaPause(
+                    reason = e.message.orEmpty(),
+                    operation = "country_stats:$cc"
+                )
+            }
+            cached?.first ?: CountryChannelStats(countryCode = cc, fromServerAggregation = false)
         }
     }
 
@@ -621,6 +654,7 @@ class IptvRepository(
                 .limit(limitCount.coerceIn(1L, 5000L))
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:admin_channels")
                     snapshot.toObjects(Channel::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, "channels", uid) }
@@ -638,6 +672,7 @@ class IptvRepository(
                 .limit(300L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:admin_countries")
                     snapshot.toObjects(Country::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedBy { it.displayOrder }
                 }
@@ -656,6 +691,7 @@ class IptvRepository(
                 .limit(100L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:admin_categories")
                     snapshot.toObjects(Category::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                         .sortedBy { it.displayOrder }
                 }
@@ -671,9 +707,10 @@ class IptvRepository(
         }
         emitAll(
             db.collection("users")
-                .limit(200L)
+                .limit(100L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:admin_users")
                     snapshot.toObjects(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, "users", uid) }
@@ -691,13 +728,14 @@ class IptvRepository(
                 .limit(50L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:admins")
                     snapshot.toObjects(AdminRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, "admins", uid) }
         )
     }
 
-    fun observeActivityLogs(limitCount: Long = 100L): Flow<List<ActivityLog>> = flow {
+    fun observeActivityLogs(limitCount: Long = 50L): Flow<List<ActivityLog>> = flow {
         val uid = requireUserId()
         if (FirestoreQuotaGuard.isPaused()) {
             emit(emptyList())
@@ -706,9 +744,10 @@ class IptvRepository(
         emitAll(
             db.collection("activityLogs")
                 .orderBy("createdAt", Query.Direction.DESCENDING)
-                .limit(limitCount.coerceIn(1L, 200L))
+                .limit(limitCount.coerceIn(1L, 100L))
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:activityLogs")
                     snapshot.toObjects(ActivityLog::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error -> logFlowError(error, OperationType.LIST, "activityLogs", uid) }
@@ -724,6 +763,7 @@ class IptvRepository(
         details: String = "",
         actorIsAdmin: Boolean = false
     ) {
+        if (FirestoreQuotaGuard.isPaused()) return
         val user = auth.currentUser ?: return
         val effectiveRole = if (actorIsAdmin || isBootstrappedAdminUser(user)) "admin" else "user"
         if (action.value.startsWith("ADMIN_") && effectiveRole != "admin") return
@@ -755,6 +795,7 @@ class IptvRepository(
                 return Result.failure(FirestoreQuotaPausedException())
             }
             val docs = db.collection("activityLogs").limit(500L).get().await()
+            FirestoreQuotaGuard.recordReads(docs.size().coerceAtLeast(1), "get:activityLogs")
             var deleted = 0
             docs.documents.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
                 val batch = db.batch()
@@ -778,41 +819,66 @@ class IptvRepository(
     fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
         val uid = requireUserId()
         check(uid == userId) { "User mismatch" }
+        if (FirestoreQuotaGuard.isPaused()) {
+            emit(null)
+            return@flow
+        }
         emitAll(
             db.collection("users").document(userId)
                 .snapshots()
                 .map { snapshot ->
                     if (snapshot.exists()) {
+                        FirestoreQuotaGuard.recordReads(1, "listen:users/$userId")
                         snapshot.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     } else null
                 }
-                .catch { error -> logFlowError(error, OperationType.GET, "users/$userId", uid) }
+                .catch { error ->
+                    logFlowError(error, OperationType.GET, "users/$userId", uid)
+                    emit(null)
+                }
         )
     }
 
     fun observeFavorites(userId: String): Flow<List<FavoriteChannel>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "User mismatch" }
+        if (FirestoreQuotaGuard.isPaused()) {
+            emit(emptyList())
+            return@flow
+        }
         emitAll(
             db.collection("users").document(userId).collection("favorites")
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:users/$userId/favorites")
                     snapshot.toObjects(FavoriteChannel::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
-                .catch { error -> logFlowError(error, OperationType.LIST, "users/$userId/favorites", uid) }
+                .catch { error ->
+                    logFlowError(error, OperationType.LIST, "users/$userId/favorites", uid)
+                    emit(emptyList())
+                }
         )
     }
 
     fun observeWatchHistory(userId: String): Flow<List<WatchHistoryEntry>> = flow {
         val uid = requireUserId()
         check(uid == userId) { "User mismatch" }
+        if (FirestoreQuotaGuard.isPaused()) {
+            emit(emptyList())
+            return@flow
+        }
         emitAll(
             db.collection("users").document(userId).collection("watchHistory")
+                .limit(100L)
                 .snapshots()
                 .map { snapshot ->
+                    FirestoreQuotaGuard.recordReads(snapshot.size(), "listen:users/$userId/watchHistory")
                     snapshot.toObjects(WatchHistoryEntry::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
-                .catch { error -> logFlowError(error, OperationType.LIST, "users/$userId/watchHistory", uid) }
+                .catch { error ->
+                    logFlowError(error, OperationType.LIST, "users/$userId/watchHistory", uid)
+                    emit(emptyList())
+                }
         )
     }
 
@@ -853,9 +919,11 @@ class IptvRepository(
 
     suspend fun ensureUserProfile(user: FirebaseUser, preferredLang: String, darkMode: Boolean): Result<Unit> {
         val path = "users/${user.uid}"
+        if (FirestoreQuotaGuard.isPaused()) return Result.success(Unit)
         return try {
             val docRef = db.collection("users").document(user.uid)
             val snap = docRef.get().await()
+            FirestoreQuotaGuard.recordReads(1, "get:$path")
             if (!snap.exists()) {
                 val safeName = user.resolveDisplayName().take(80)
                 val safeEmail = user.resolveEmailAddress().take(160)
@@ -893,6 +961,7 @@ class IptvRepository(
         darkMode: Boolean
     ): Result<Unit> {
         var path = "users/unknown"
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         return try {
             val uid = requireUserId()
             path = "users/$uid"
@@ -923,6 +992,7 @@ class IptvRepository(
 
     suspend fun toggleFavorite(channel: Channel, isCurrentlyFavorite: Boolean): Result<Unit> {
         var path = "users/unknown/favorites/${channel.id}"
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         return try {
             val uid = requireUserId()
             val safeChannelId = sanitizeId(channel.id)
@@ -974,6 +1044,7 @@ class IptvRepository(
 
     suspend fun recordWatchHistory(channel: Channel): Result<Unit> {
         var path = "users/unknown/watchHistory/${channel.id}"
+        if (FirestoreQuotaGuard.isPaused()) return Result.success(Unit)
         return try {
             val uid = requireUserId()
             if (!channel.isLivePlayable) return Result.success(Unit)
@@ -984,6 +1055,7 @@ class IptvRepository(
             val docRef = db.collection("users").document(uid)
                 .collection("watchHistory").document(safeChannelId)
             val snap = docRef.get().await()
+            FirestoreQuotaGuard.recordReads(1, "get:$path")
             if (snap.exists()) {
                 val currentCount = snap.getLong("watchCount") ?: 1L
                 docRef.update(
@@ -1049,10 +1121,12 @@ class IptvRepository(
 
     suspend fun clearWatchHistory(): Result<Unit> {
         var path = "users/unknown/watchHistory"
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         return try {
             val uid = requireUserId()
             path = "users/$uid/watchHistory"
             val docs = db.collection("users").document(uid).collection("watchHistory").get().await()
+            FirestoreQuotaGuard.recordReads(docs.size().coerceAtLeast(1), "get:$path")
             docs.documents.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
                 val batch = db.batch()
                 chunk.forEach { batch.delete(it.reference) }
@@ -1080,93 +1154,143 @@ class IptvRepository(
             if (FirestoreQuotaGuard.isPaused()) {
                 return Result.failure(FirestoreQuotaPausedException())
             }
-
-            val existingCountryIds = db.collection("countries").limit(400L).get().await().documents.map { it.id }.toSet()
-            val countriesToInsert = if (forceSyncBaseline) {
-                WorldCountriesCatalog.allCountries.filter { sanitizeId(it.id) !in existingCountryIds }
-            } else if (existingCountryIds.size < 50) {
-                WorldCountriesCatalog.allCountries.filter { sanitizeId(it.id) !in existingCountryIds }
-            } else {
-                emptyList()
+            if (!forceSyncBaseline && FirestoreQuotaGuard.shouldSkipAutoSeedCheck()) {
+                FirestoreQuotaGuard.recordCacheHit("seed_catalog_cooldown")
+                return Result.success(Unit)
             }
-            countriesToInsert.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
-                val batch = db.batch()
-                chunk.forEach { country ->
-                    val docRef = db.collection("countries").document(sanitizeId(country.id))
-                    batch.set(
-                        docRef,
-                        mapOf(
-                            "code" to country.code,
-                            "name" to country.name,
-                            "nativeName" to country.nativeName,
-                            "flagEmoji" to country.flagEmoji,
-                            "region" to country.region,
-                            "popular" to country.popular,
-                            "specialSection" to country.specialSection,
-                            "status" to "active",
-                            "displayOrder" to country.displayOrder,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
+
+            if (forceSyncBaseline) {
+                val existingCountryIds = FirestoreBackoff.withExponentialBackoff("list:countries_seed") {
+                    db.collection("countries").limit(400L).get().await()
+                }.also { FirestoreQuotaGuard.recordReads(it.size().coerceAtLeast(1), "seed_countries_check") }
+                    .documents.map { it.id }.toSet()
+                val countriesToInsert = WorldCountriesCatalog.allCountries.filter { sanitizeId(it.id) !in existingCountryIds }
+                countriesToInsert.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { country ->
+                        val docRef = db.collection("countries").document(sanitizeId(country.id))
+                        batch.set(
+                            docRef,
+                            mapOf(
+                                "code" to country.code,
+                                "name" to country.name,
+                                "nativeName" to country.nativeName,
+                                "flagEmoji" to country.flagEmoji,
+                                "region" to country.region,
+                                "popular" to country.popular,
+                                "specialSection" to country.specialSection,
+                                "status" to "active",
+                                "displayOrder" to country.displayOrder,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
                         )
-                    )
+                    }
+                    batch.commit().await()
                 }
-                batch.commit().await()
-            }
 
-            val existingCategoryIds = db.collection("categories").get().await().documents.map { it.id }.toSet()
-            val categoriesToInsert = if (forceSyncBaseline || existingCategoryIds.size < CatalogSeeder.defaultCategories.size) {
-                CatalogSeeder.defaultCategories.filter { sanitizeId(it.id) !in existingCategoryIds }
-            } else {
-                emptyList()
-            }
-            categoriesToInsert.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
-                val batch = db.batch()
-                chunk.forEach { cat ->
-                    val docRef = db.collection("categories").document(sanitizeId(cat.id))
-                    batch.set(
-                        docRef,
-                        mapOf(
-                            "name" to cat.name,
-                            "bengaliName" to cat.bengaliName,
-                            "iconKey" to cat.iconKey,
-                            "accentHex" to cat.accentHex,
-                            "status" to "active",
-                            "displayOrder" to cat.displayOrder,
-                            "createdAt" to FieldValue.serverTimestamp(),
-                            "updatedAt" to FieldValue.serverTimestamp()
+                val existingCategoryIds = FirestoreBackoff.withExponentialBackoff("list:categories_seed") {
+                    db.collection("categories").get().await()
+                }.also { FirestoreQuotaGuard.recordReads(it.size().coerceAtLeast(1), "seed_categories_check") }
+                    .documents.map { it.id }.toSet()
+                val categoriesToInsert = CatalogSeeder.defaultCategories.filter { sanitizeId(it.id) !in existingCategoryIds }
+                categoriesToInsert.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
+                    val batch = db.batch()
+                    chunk.forEach { cat ->
+                        val docRef = db.collection("categories").document(sanitizeId(cat.id))
+                        batch.set(
+                            docRef,
+                            mapOf(
+                                "name" to cat.name,
+                                "bengaliName" to cat.bengaliName,
+                                "iconKey" to cat.iconKey,
+                                "accentHex" to cat.accentHex,
+                                "status" to "active",
+                                "displayOrder" to cat.displayOrder,
+                                "createdAt" to FieldValue.serverTimestamp(),
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
                         )
-                    )
+                    }
+                    batch.commit().await()
                 }
-                batch.commit().await()
+            } else {
+                // Lightweight existence check (at most 2 reads instead of ~430 reads + 4 server counts)
+                val countryProbe = db.collection("countries").limit(50L).get().await()
+                FirestoreQuotaGuard.recordReads(countryProbe.size().coerceAtLeast(1), "seed_country_probe")
+                if (countryProbe.size() < 50) {
+                    val existingCountryIds = countryProbe.documents.map { it.id }.toSet()
+                    WorldCountriesCatalog.allCountries.filter { sanitizeId(it.id) !in existingCountryIds }
+                        .chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
+                            val batch = db.batch()
+                            chunk.forEach { country ->
+                                val docRef = db.collection("countries").document(sanitizeId(country.id))
+                                batch.set(
+                                    docRef,
+                                    mapOf(
+                                        "code" to country.code,
+                                        "name" to country.name,
+                                        "nativeName" to country.nativeName,
+                                        "flagEmoji" to country.flagEmoji,
+                                        "region" to country.region,
+                                        "popular" to country.popular,
+                                        "specialSection" to country.specialSection,
+                                        "status" to "active",
+                                        "displayOrder" to country.displayOrder,
+                                        "createdAt" to FieldValue.serverTimestamp(),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                            batch.commit().await()
+                        }
+                }
+                val categoryProbe = db.collection("categories").limit(CatalogSeeder.defaultCategories.size.toLong()).get().await()
+                FirestoreQuotaGuard.recordReads(categoryProbe.size().coerceAtLeast(1), "seed_category_probe")
+                if (categoryProbe.size() < CatalogSeeder.defaultCategories.size) {
+                    val existingCatIds = categoryProbe.documents.map { it.id }.toSet()
+                    CatalogSeeder.defaultCategories.filter { sanitizeId(it.id) !in existingCatIds }
+                        .chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
+                            val batch = db.batch()
+                            chunk.forEach { cat ->
+                                val docRef = db.collection("categories").document(sanitizeId(cat.id))
+                                batch.set(
+                                    docRef,
+                                    mapOf(
+                                        "name" to cat.name,
+                                        "bengaliName" to cat.bengaliName,
+                                        "iconKey" to cat.iconKey,
+                                        "accentHex" to cat.accentHex,
+                                        "status" to "active",
+                                        "displayOrder" to cat.displayOrder,
+                                        "createdAt" to FieldValue.serverTimestamp(),
+                                        "updatedAt" to FieldValue.serverTimestamp()
+                                    )
+                                )
+                            }
+                            batch.commit().await()
+                        }
+                }
             }
 
-            // Use server count() aggregations instead of scanning the entire channels collection
-            val totalChannelsCount = db.collection("channels").count().get(AggregateSource.SERVER).await().count
-            val liveBdCount = db.collection("channels")
-                .whereEqualTo("countryCode", "BD")
-                .whereEqualTo("status", ChannelStatus.ACTIVE.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val liveInCount = db.collection("channels")
-                .whereEqualTo("countryCode", "IN")
-                .whereEqualTo("status", ChannelStatus.ACTIVE.value)
-                .count().get(AggregateSource.SERVER).await().count
-            val bdDiagnosedCount = db.collection("channels")
-                .whereEqualTo("countryCode", "BD")
-                .whereIn("status", listOf(ChannelStatus.BROKEN.value, ChannelStatus.AUTH_REQUIRED.value))
-                .count().get(AggregateSource.SERVER).await().count
-            val somoyYoutubeSynced = runCatching {
-                val doc = db.collection("channels").document("iptv_SomoyNewsTV_bd").get().await()
-                doc.getString("status") == ChannelStatus.ACTIVE.value &&
-                    !doc.getString("youtubeVideoId").isNullOrBlank()
-            }.getOrDefault(false)
+            val somoySnap = db.collection("channels").document("iptv_SomoyNewsTV_bd").get().await()
+            FirestoreQuotaGuard.recordReads(1, "seed_somoy_probe")
+            val somoyYoutubeSynced = somoySnap.exists() &&
+                somoySnap.getString("status") == ChannelStatus.ACTIVE.value &&
+                !somoySnap.getString("youtubeVideoId").isNullOrBlank()
 
-            if (forceSyncBaseline || totalChannelsCount == 0L || liveBdCount < 25L || liveInCount < 100L || !somoyYoutubeSynced) {
-                batchImportChannels(
-                    channels = CatalogSeeder.starterAllDirectoryChannels,
-                    skipDuplicates = true,
-                    overwriteExistingStreams = forceSyncBaseline
-                ).getOrThrow()
+            if (forceSyncBaseline || !somoyYoutubeSynced) {
+                val totalChannelsCount = db.collection("channels").count().get(AggregateSource.SERVER).await().count
+                FirestoreQuotaGuard.recordReads(1, "seed_channel_count")
+                if (forceSyncBaseline || totalChannelsCount == 0L || !somoyYoutubeSynced) {
+                    batchImportChannels(
+                        channels = CatalogSeeder.starterAllDirectoryChannels,
+                        skipDuplicates = true,
+                        overwriteExistingStreams = forceSyncBaseline
+                    ).getOrThrow()
+                }
             }
+            FirestoreQuotaGuard.markSeedCheckCompleted()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1186,6 +1310,9 @@ class IptvRepository(
     ): Result<BulkImportReport> {
         return try {
             requireUserId()
+            if (FirestoreQuotaGuard.isPaused()) {
+                return Result.failure(FirestoreQuotaPausedException())
+            }
             if (channels.isEmpty()) {
                 return Result.success(BulkImportReport(summaryMessage = "No channels to import."))
             }
@@ -1282,14 +1409,39 @@ class IptvRepository(
                 )
             }
 
-            // Scalable ID-based lookup using chunks of 30 (never loads the entire collection)
+            // Scalable ID + duplicateKey lookup using chunks of 30 (never loads the entire collection)
             val existingDocsById = HashMap<String, DocumentSnapshot>(prepared.size)
+            val existingDocsByDupKey = HashMap<String, DocumentSnapshot>(prepared.size)
             prepared.map { it.first }.distinct().chunked(ID_LOOKUP_CHUNK_SIZE).forEach { idChunk ->
-                val snap = db.collection("channels")
-                    .whereIn(FieldPath.documentId(), idChunk)
-                    .get()
-                    .await()
+                if (shouldPause() || FirestoreQuotaGuard.isPaused()) return@forEach
+                val snap = FirestoreBackoff.withExponentialBackoff("batch_id_lookup") {
+                    db.collection("channels")
+                        .whereIn(FieldPath.documentId(), idChunk)
+                        .get()
+                        .await()
+                }
+                FirestoreQuotaGuard.recordReads(snap.size().coerceAtLeast(1), "batch_id_lookup")
                 snap.documents.forEach { doc -> existingDocsById[doc.id] = doc }
+            }
+            if (skipDuplicates && !preserveExistingRecords) {
+                prepared.map { it.second.duplicateKey }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .chunked(ID_LOOKUP_CHUNK_SIZE)
+                    .forEach { keyChunk ->
+                        if (shouldPause() || FirestoreQuotaGuard.isPaused()) return@forEach
+                        val snap = FirestoreBackoff.withExponentialBackoff("batch_dup_lookup") {
+                            db.collection("channels")
+                                .whereIn("duplicateKey", keyChunk)
+                                .get()
+                                .await()
+                        }
+                        FirestoreQuotaGuard.recordReads(snap.size().coerceAtLeast(1), "batch_dup_lookup")
+                        snap.documents.forEach { doc ->
+                            val dk = doc.getString("duplicateKey").orEmpty()
+                            if (dk.isNotBlank()) existingDocsByDupKey.putIfAbsent(dk, doc)
+                        }
+                    }
             }
 
             var importedCount = 0
@@ -1318,7 +1470,19 @@ class IptvRepository(
                 chunk.forEach { (docId, ch) ->
                     val docRef = db.collection("channels").document(docId)
                     val existingDoc = existingDocsById[docId]
+                    val dupKeyDoc = if (existingDoc == null && skipDuplicates && ch.duplicateKey.isNotBlank()) {
+                        existingDocsByDupKey[ch.duplicateKey]
+                    } else null
                     val incomingHasValidUrl = ch.streamUrl.startsWith("http://") || ch.streamUrl.startsWith("https://")
+
+                    if (existingDoc == null && dupKeyDoc != null) {
+                        skippedDuplicates++
+                        skippedExistingCount++
+                        if (existingKeptIds.size < 300) existingKeptIds += dupKeyDoc.id
+                        processedSoFar++
+                        if (sampleDuplicates.size < 10) sampleDuplicates += "${ch.name} (duplicate key preserved)"
+                        return@forEach
+                    }
 
                     if (existingDoc != null) {
                         if (preserveExistingRecords) {
@@ -1495,19 +1659,19 @@ class IptvRepository(
                 if (opsInBatch > 0) {
                     var committed = false
                     var lastErr: Exception? = null
-                    for (attempt in 0..1) {
-                        try {
+                    try {
+                        FirestoreBackoff.withExponentialBackoff(
+                            operation = "batch_commit_channels",
+                            maxAttempts = 3,
+                            initialDelayMs = 900L
+                        ) {
                             batch.commit().await()
-                            committed = true
-                            break
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (e: Exception) {
-                            lastErr = e
-                            if (attempt == 0) {
-                                kotlinx.coroutines.delay(900L)
-                            }
                         }
+                        committed = true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        lastErr = e
                     }
                     if (committed) {
                         importedCount += batchImported
@@ -1517,12 +1681,15 @@ class IptvRepository(
                         batchNewIds.forEach { nid ->
                             if (importedIds.size < 300) importedIds += nid
                         }
+                        FirestoreQuotaGuard.markCloudSyncCompleted()
                     } else {
                         val err = lastErr
-                        val isQuota = (err as? FirebaseFirestoreException)?.code == FirebaseFirestoreException.Code.RESOURCE_EXHAUSTED ||
-                            err?.message?.contains("RESOURCE_EXHAUSTED", ignoreCase = true) == true
-                        if (isQuota) {
-                            return Result.failure(err)
+                        if (FirestoreQuotaGuard.isQuotaExceededError(err)) {
+                            FirestoreQuotaGuard.tripQuotaPause(
+                                reason = err?.message.orEmpty(),
+                                operation = "batch_import_channels"
+                            )
+                            return Result.failure(err ?: FirestoreQuotaPausedException())
                         }
                         failedImportsCount += opsInBatch
                         failedIds.addAll(batchChannelIds)
@@ -1583,6 +1750,7 @@ class IptvRepository(
             .limit(sampleLimit.coerceIn(100L, 5000L))
             .get()
             .await()
+        FirestoreQuotaGuard.recordReads(snap.size().coerceAtLeast(1), "channels_duplicates")
         val list = snap.toObjects(Channel::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
         Result.success(BulkCatalogParser.findDuplicateGroups(list))
     } catch (e: CancellationException) {
@@ -1594,6 +1762,9 @@ class IptvRepository(
 
     suspend fun deleteChannelsByIds(ids: List<String>): Result<Int> = try {
         requireUserId()
+        if (FirestoreQuotaGuard.isPaused()) {
+            return Result.failure(FirestoreQuotaPausedException())
+        }
         val cleanIds = ids.map { sanitizeId(it) }.distinct()
         var deleted = 0
         cleanIds.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
@@ -1624,6 +1795,7 @@ class IptvRepository(
         results: List<StreamHealthCheckResult>,
         autoFlagBroken: Boolean = true
     ): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         return try {
             requireUserId()
             results.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
@@ -1682,6 +1854,7 @@ class IptvRepository(
         outcomes: List<com.example.data.network.ChannelDiscoveryOutcome>,
         summary: String
     ): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         return try {
             requireUserId()
             outcomes.chunked(BATCH_CHUNK_SIZE).forEach { chunk ->
@@ -1743,6 +1916,7 @@ class IptvRepository(
         isPermanentError: Boolean,
         logDetails: String
     ): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = sanitizeId(channel.id)
         val path = "channels/$docId"
         return try {
@@ -1785,6 +1959,7 @@ class IptvRepository(
     }
 
     suspend fun saveChannel(channel: Channel, isEdit: Boolean): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = if (isEdit && channel.id.isNotBlank()) sanitizeId(channel.id)
         else sanitizeId("ch_${System.currentTimeMillis()}")
         val path = "channels/$docId"
@@ -1820,6 +1995,7 @@ class IptvRepository(
                     .limit(2)
                     .get()
                     .await()
+                FirestoreQuotaGuard.recordReads(dupSnap.size().coerceAtLeast(1), "channels_dup_check")
                 if (!dupSnap.isEmpty) {
                     return Result.failure(
                         IllegalStateException("A duplicate channel \"$cleanName\" already exists for $normalizedCountry.")
@@ -1919,6 +2095,7 @@ class IptvRepository(
     }
 
     suspend fun toggleChannelStatus(channel: Channel, active: Boolean): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = sanitizeId(channel.id)
         val path = "channels/$docId"
         return try {
@@ -1961,6 +2138,7 @@ class IptvRepository(
     }
 
     suspend fun deleteChannel(channelId: String): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = sanitizeId(channelId)
         val path = "channels/$docId"
         return try {
@@ -1982,6 +2160,7 @@ class IptvRepository(
     }
 
     suspend fun saveCategory(category: Category, isEdit: Boolean): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = if (isEdit && category.id.isNotBlank()) sanitizeId(category.id)
         else sanitizeId(category.name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_').ifBlank { "cat_${System.currentTimeMillis()}" })
         val path = "categories/$docId"
@@ -2032,6 +2211,7 @@ class IptvRepository(
     }
 
     suspend fun deleteCategory(categoryId: String): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = sanitizeId(categoryId)
         val path = "categories/$docId"
         return try {
@@ -2053,6 +2233,7 @@ class IptvRepository(
     }
 
     suspend fun saveCountry(country: Country, isEdit: Boolean): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val cleanCode = country.code.trim().uppercase().take(10)
         val docId = if (isEdit && country.id.isNotBlank()) sanitizeId(country.id)
         else sanitizeId(cleanCode.ifBlank { "ct_${System.currentTimeMillis()}" })
@@ -2112,6 +2293,7 @@ class IptvRepository(
     }
 
     suspend fun deleteCountry(countryId: String): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val docId = sanitizeId(countryId)
         val path = "countries/$docId"
         return try {
@@ -2133,6 +2315,7 @@ class IptvRepository(
     }
 
     suspend fun setUserAdminRole(targetUser: UserProfile, makeAdmin: Boolean): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val uid = sanitizeId(targetUser.userId)
         return try {
             val actorUid = requireUserId()
@@ -2179,6 +2362,7 @@ class IptvRepository(
     }
 
     suspend fun setUserStatus(targetUid: String, active: Boolean, userEmail: String = ""): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val uid = sanitizeId(targetUid)
         return try {
             val actorUid = requireUserId()
@@ -2226,7 +2410,7 @@ class IptvRepository(
     fun observeBlockedEmailStatus(email: String): Flow<BlockedEmailRecord?> = flow {
         val uid = auth.currentUser?.uid
         val clean = normalizeEmailLower(email)
-        if (uid == null || !isValidEmailFormat(clean) || clean == BOOTSTRAP_ADMIN_EMAIL.lowercase()) {
+        if (uid == null || !isValidEmailFormat(clean) || clean == BOOTSTRAP_ADMIN_EMAIL.lowercase() || FirestoreQuotaGuard.isPaused()) {
             emit(null)
             return@flow
         }
@@ -2237,13 +2421,14 @@ class IptvRepository(
                 .snapshots()
                 .map { snap ->
                     if (snap.exists()) {
+                        FirestoreQuotaGuard.recordReads(1, "listen:blockedEmails/$docId")
                         snap.toObject(BlockedEmailRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     } else {
                         null
                     }
                 }
                 .catch { error ->
-                    if (error is CancellationException) throw error
+                    logFlowError(error, OperationType.GET, "blockedEmails/$docId", uid)
                     emit(null)
                 }
         )
@@ -2261,6 +2446,7 @@ class IptvRepository(
                 .limit(100L)
                 .snapshots()
                 .map { snap ->
+                    FirestoreQuotaGuard.recordReads(snap.size().coerceAtLeast(1), "listen:blockedEmails")
                     snap.toObjects(BlockedEmailRecord::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                 }
                 .catch { error ->
@@ -2271,6 +2457,7 @@ class IptvRepository(
     }
 
     suspend fun blockGmail(rawEmail: String, reason: String = "Blocked by Admin"): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val cleanEmail = normalizeEmailLower(rawEmail)
         if (!isValidEmailFormat(cleanEmail)) {
             return Result.failure(IllegalArgumentException("Enter a valid Gmail / email address to block."))
@@ -2304,6 +2491,7 @@ class IptvRepository(
                     .limit(5)
                     .get()
                     .await()
+                FirestoreQuotaGuard.recordReads(matchingUsers.size().coerceAtLeast(1), "block_gmail_user_lookup")
                 matchingUsers.documents.forEach { userDoc ->
                     userDoc.reference.update(
                         mapOf(
@@ -2330,6 +2518,7 @@ class IptvRepository(
     }
 
     suspend fun unblockGmail(rawEmail: String): Result<Unit> {
+        if (FirestoreQuotaGuard.isPaused()) return Result.failure(FirestoreQuotaPausedException())
         val cleanEmail = normalizeEmailLower(rawEmail)
         if (!isValidEmailFormat(cleanEmail)) {
             return Result.failure(IllegalArgumentException("Invalid Gmail address."))
@@ -2345,6 +2534,7 @@ class IptvRepository(
                     .limit(5)
                     .get()
                     .await()
+                FirestoreQuotaGuard.recordReads(matchingUsers.size().coerceAtLeast(1), "unblock_gmail_user_lookup")
                 matchingUsers.documents.forEach { userDoc ->
                     userDoc.reference.update(
                         mapOf(

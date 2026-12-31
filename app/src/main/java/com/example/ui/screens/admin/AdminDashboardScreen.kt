@@ -71,8 +71,10 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -98,8 +100,10 @@ import com.example.data.model.Country
 import com.example.data.model.FullMetadataSyncStatus
 import com.example.data.model.SyncImportHistorySnapshot
 import com.example.data.preferences.AppPreferences
+import com.example.data.repository.FirestoreQuotaGuard
 import com.example.data.repository.IptvRepository
 import com.example.data.seed.WorldCountriesCatalog
+import kotlinx.coroutines.delay
 import com.example.ui.components.ChannelLogoAvatar
 import com.example.ui.theme.CrispWhite
 import com.example.ui.theme.ElectricBlue
@@ -123,7 +127,6 @@ import com.example.BuildConfig
 import com.example.playback.formatQaTestDate
 import com.example.ui.screens.qa.DeviceQaContent
 import com.example.ui.viewmodel.AdminViewModel
-import com.example.ui.viewmodel.EntertainmentViewModel
 import com.example.update.AdminPublishUpdateDialog
 import com.example.update.AppUpdateInfo
 import com.example.update.AppUpdatePolicy
@@ -136,8 +139,7 @@ import kotlinx.coroutines.launch
 fun AdminDashboardScreen(
     adminViewModel: AdminViewModel,
     connectedAdminEmail: String = IptvRepository.BOOTSTRAP_ADMIN_EMAIL,
-    onBack: () -> Unit,
-    entertainmentViewModel: EntertainmentViewModel? = null
+    onBack: () -> Unit
 ) {
     val stats by adminViewModel.stats.collectAsStateWithLifecycle()
     val serverMetrics by adminViewModel.serverMetrics.collectAsStateWithLifecycle()
@@ -207,6 +209,8 @@ fun AdminDashboardScreen(
 
     val localStats by adminViewModel.localCatalogStats.collectAsStateWithLifecycle()
     val localBackups by adminViewModel.localBackups.collectAsStateWithLifecycle()
+    val adminPagedChannels by adminViewModel.adminPagedChannels.collectAsStateWithLifecycle()
+    val adminStatusCounts by adminViewModel.adminStatusCounts.collectAsStateWithLifecycle()
     val databaseIntegrityAudit by adminViewModel.databaseIntegrityAudit.collectAsStateWithLifecycle()
     val isRunningIntegrityAudit by adminViewModel.isRunningIntegrityAudit.collectAsStateWithLifecycle()
 
@@ -231,7 +235,10 @@ fun AdminDashboardScreen(
         localStats.authRequiredChannels,
         if (serverMetrics.fromServerAggregation && !useMergedTotal) serverMetrics.authRequiredChannels else stats.authRequiredChannels.toLong()
     )
-    val invalidUrlDisplay = if (serverMetrics.fromServerAggregation && !useMergedTotal) serverMetrics.invalidUrlChannels else stats.invalidUrlChannels.toLong()
+    val invalidUrlDisplay = maxOf(
+        localStats.invalidUrlChannels,
+        if (serverMetrics.fromServerAggregation && !useMergedTotal) serverMetrics.invalidUrlChannels else stats.invalidUrlChannels.toLong()
+    )
     val countriesDisplay = maxOf(
         if (serverMetrics.fromServerAggregation) serverMetrics.totalCountries else 0L,
         stats.totalCountries.toLong(),
@@ -239,7 +246,8 @@ fun AdminDashboardScreen(
     )
     val categoriesDisplay = maxOf(
         if (serverMetrics.fromServerAggregation) serverMetrics.totalCategories else 0L,
-        stats.totalCategories.toLong()
+        stats.totalCategories.toLong(),
+        localStats.categoriesWithChannelsCount.toLong()
     )
 
     val snackbarHostState = remember { SnackbarHostState() }
@@ -249,40 +257,23 @@ fun AdminDashboardScreen(
             adminViewModel.clearFeedback()
         }
     }
-    if (entertainmentViewModel != null) {
-        val mediaFeedback by entertainmentViewModel.feedback.collectAsStateWithLifecycle()
-        LaunchedEffect(mediaFeedback) {
-            mediaFeedback?.let {
-                snackbarHostState.showSnackbar(it)
-                entertainmentViewModel.clearFeedback()
-            }
-        }
-    }
-
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     var activityUserFilter by rememberSaveable { mutableStateOf<String?>(null) }
     var userSearch by rememberSaveable { mutableStateOf("") }
 
     val brokenAlertsCount = (brokenDisplay + authReqDisplay + invalidUrlDisplay).toInt()
-    val mediaCountLabel: Int? = if (entertainmentViewModel != null) {
-        val list by entertainmentViewModel.adminItems.collectAsStateWithLifecycle()
-        list.size
-    } else null
-    val tabs = buildList {
-        add("Overview")
-        add(if (activityLogs.isNotEmpty()) "Activity (${activityLogs.size})" else "Activity")
-        add(if (brokenAlertsCount > 0) "Health ($brokenAlertsCount)" else "Health")
-        add("Device QA")
-        add("Diagnostics")
-        add("Channels ($totalRecordsDisplay)")
-        add("Categories ($categoriesDisplay)")
-        add("Countries ($countriesDisplay)")
-        add("Users (${users.size})")
-        add("Production Health")
-        if (entertainmentViewModel != null) {
-            add(if (mediaCountLabel != null && mediaCountLabel > 0) "Media ($mediaCountLabel)" else "Media")
-        }
-    }
+    val tabs = listOf(
+        "Overview",
+        if (activityLogs.isNotEmpty()) "Activity (${activityLogs.size})" else "Activity",
+        if (brokenAlertsCount > 0) "Health ($brokenAlertsCount)" else "Health",
+        "Device QA",
+        "Diagnostics",
+        "Channels ($totalRecordsDisplay)",
+        "Categories ($categoriesDisplay)",
+        "Countries ($countriesDisplay)",
+        "Users (${users.size})",
+        "Production Health"
+    )
 
     var showChannelDialog by remember { mutableStateOf(false) }
     var editingChannel by remember { mutableStateOf<Channel?>(null) }
@@ -305,7 +296,7 @@ fun AdminDashboardScreen(
     var isPublishingUpdate by remember { mutableStateOf(false) }
     var publishUpdateError by remember { mutableStateOf<String?>(null) }
     var isPushingOneTapUpdate by remember { mutableStateOf(false) }
-    var oneTapUpdateNote by rememberSaveable { mutableStateOf("Live TV, Movies, Cartoons & Channels updated") }
+    var oneTapUpdateNote by rememberSaveable { mutableStateOf("Live TV & Channels updated") }
     var blockGmailInput by rememberSaveable { mutableStateOf("") }
     var blockReasonInput by rememberSaveable { mutableStateOf("") }
     val appUpdateRepository = remember(context) {
@@ -349,7 +340,14 @@ fun AdminDashboardScreen(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
-                title = { Text("Global Admin Console", style = MaterialTheme.typography.titleLarge) },
+                title = {
+                    Text(
+                        "Global Admin Console",
+                        style = MaterialTheme.typography.titleLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
                 navigationIcon = {
                     IconButton(onClick = onBack, modifier = Modifier.testTag("admin_back_button")) {
                         Icon(
@@ -415,6 +413,25 @@ fun AdminDashboardScreen(
                 }
             }
             if (quotaStatus.isPaused) {
+                var nowTickMs by remember(quotaStatus.isPaused, quotaStatus.lastManualRetryAttemptMs) {
+                    mutableLongStateOf(System.currentTimeMillis())
+                }
+                val cooldownSec = quotaStatus.manualRetryCooldownRemainingSec(nowTickMs)
+                LaunchedEffect(quotaStatus.isPaused, quotaStatus.lastManualRetryAttemptMs, cooldownSec > 0L) {
+                    while (quotaStatus.isPaused) {
+                        val curNow = System.currentTimeMillis()
+                        nowTickMs = curNow
+                        if (quotaStatus.manualRetryCooldownRemainingSec(curNow) <= 0L) break
+                        delay(1_000L)
+                    }
+                }
+                val retryLabel = if (cooldownSec > 0L) {
+                    val mm = cooldownSec / 60L
+                    val ss = cooldownSec % 60L
+                    "অপেক্ষা (${mm}:${ss.toString().padStart(2, '0')})"
+                } else {
+                    "পুনরায় চেষ্টা"
+                }
                 Surface(
                     color = AmberWarning.copy(alpha = 0.16f),
                     border = BorderStroke(1.dp, AmberWarning.copy(alpha = 0.55f)),
@@ -422,31 +439,48 @@ fun AdminDashboardScreen(
                         .fillMaxWidth()
                         .testTag("admin_quota_paused_banner")
                 ) {
-                    Row(
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Cloud Sync Paused (Daily Quota Reached)",
-                                style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.Bold,
-                                color = AmberWarning
-                            )
-                            Text(
-                                text = "Showing offline cache & bundled catalog. Next safe sync: ${quotaStatus.nextRetryFormattedUtc()} (~${quotaStatus.remainingDurationLabel()}).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                        }
-                        TextButton(
-                            onClick = { adminViewModel.retryCloudSyncAfterQuota() },
-                            modifier = Modifier.testTag("admin_quota_retry_btn")
+                        Text(
+                            text = quotaStatus.bengaliStatusTitle(),
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = AmberWarning
+                        )
+                        Text(
+                            text = quotaStatus.bengaliSummaryMessage(nowTickMs),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Text("Retry", color = ElectricBlueBright)
+                            Text(
+                                text = "সেশন রিড: ${quotaStatus.sessionReadCount} • ক্যাশ হিট: ${quotaStatus.sessionCacheHitCount}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { adminViewModel.retryCloudSyncAfterQuota() },
+                                enabled = !isBusy && cooldownSec <= 0L,
+                                modifier = Modifier.testTag("admin_quota_retry_btn")
+                            ) {
+                                Text(
+                                    text = retryLabel,
+                                    color = if (!isBusy && cooldownSec <= 0L) ElectricBlueBright
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
+                                )
+                            }
                         }
                     }
                 }
@@ -590,9 +624,9 @@ fun AdminDashboardScreen(
 
                                     Text(
                                         text = if (configuredApkUrl.isNotBlank()) {
-                                            "One tap pushes Live TV, Movies, Cartoons & Catalog updates instantly to every installed device AND triggers APK v${(currentUpdateConfig?.latestVersionCode ?: BuildConfig.VERSION_CODE) + 1} prompt."
+                                            "One tap pushes Live TV & Catalog updates instantly to every installed device AND triggers APK v${(currentUpdateConfig?.latestVersionCode ?: BuildConfig.VERSION_CODE) + 1} prompt."
                                         } else {
-                                            "One tap pushes Live TV, Movies, Cartoons & Channel updates automatically to every installed phone without reinstalling. Add an HTTPS APK link below to also push new APK versions."
+                                            "One tap pushes Live TV & Channel updates automatically to every installed phone without reinstalling. Add an HTTPS APK link below to also push new APK versions."
                                         },
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
@@ -614,51 +648,64 @@ fun AdminDashboardScreen(
                                         onClick = {
                                             isPushingOneTapUpdate = true
                                             coroutineScope.launch {
-                                                val note = oneTapUpdateNote.trim()
-                                                    .ifBlank { "Live TV, Movies & Channels updated" }
-                                                val syncRes = appUpdateRepository.pushLiveSyncUpdate(
-                                                    versionLabel = BuildConfig.VERSION_NAME,
-                                                    message = note,
-                                                    updatedBy = connectedAdminEmail
-                                                )
-                                                var apkMsg = ""
-                                                if (configuredApkUrl.isNotBlank()) {
-                                                    val nextCode = maxOf(
-                                                        BuildConfig.VERSION_CODE + 1,
-                                                        (currentUpdateConfig?.latestVersionCode ?: BuildConfig.VERSION_CODE) + 1
+                                                try {
+                                                    val note = oneTapUpdateNote.trim()
+                                                        .ifBlank { "Live TV & Channels updated" }
+                                                    val syncRes = appUpdateRepository.pushLiveSyncUpdate(
+                                                        versionLabel = BuildConfig.VERSION_NAME,
+                                                        message = note,
+                                                        updatedBy = connectedAdminEmail
                                                     )
-                                                    val nextName = "${BuildConfig.VERSION_NAME}.$nextCode"
-                                                    val apkInfo = AppUpdateInfo(
-                                                        latestVersionCode = nextCode,
-                                                        latestVersionName = nextName,
-                                                        updateTitle = "IP TV Channel Update v$nextName",
-                                                        releaseNotes = note,
-                                                        updateUrl = configuredApkUrl,
-                                                        forceUpdate = false,
-                                                        sha256 = currentUpdateConfig?.sha256?.ifBlank { savedApkSha } ?: savedApkSha
-                                                    )
-                                                    appUpdateRepository.publishUpdate(apkInfo).onSuccess {
-                                                        currentUpdateConfig = apkInfo
-                                                        apkMsg = " + APK v$nextName pushed"
-                                                    }.onFailure { apkErr ->
-                                                        apkMsg = " (APK publish failed: ${apkErr.localizedMessage ?: "check link/SHA-256"})"
+                                                    var apkMsg = ""
+                                                    if (configuredApkUrl.isNotBlank()) {
+                                                        val nextCode = maxOf(
+                                                            BuildConfig.VERSION_CODE + 1,
+                                                            (currentUpdateConfig?.latestVersionCode ?: BuildConfig.VERSION_CODE) + 1
+                                                        )
+                                                        val nextName = "${BuildConfig.VERSION_NAME}.$nextCode"
+                                                        val safeSha = AppUpdatePolicy.resolveOneTapApkSha256(
+                                                            previousInfo = currentUpdateConfig,
+                                                            savedSha256 = savedApkSha,
+                                                            nextVersionCode = nextCode,
+                                                            targetUrl = configuredApkUrl
+                                                        )
+                                                        val apkInfo = AppUpdateInfo(
+                                                            latestVersionCode = nextCode,
+                                                            latestVersionName = nextName,
+                                                            updateTitle = "IP TV Channel Update v$nextName",
+                                                            releaseNotes = note,
+                                                            updateUrl = configuredApkUrl,
+                                                            forceUpdate = false,
+                                                            sha256 = safeSha
+                                                        )
+                                                        appUpdateRepository.publishUpdate(apkInfo).onSuccess {
+                                                            currentUpdateConfig = apkInfo
+                                                            preferences.saveUpdateReleaseDefaults(apkInfo.updateUrl, apkInfo.sha256)
+                                                            apkMsg = if (safeSha.isEmpty()) {
+                                                                " + APK v$nextName pushed (old SHA-256 cleared)"
+                                                            } else {
+                                                                " + APK v$nextName pushed"
+                                                            }
+                                                        }.onFailure { apkErr ->
+                                                            apkMsg = " (APK publish failed: ${apkErr.localizedMessage ?: "check link/SHA-256"})"
+                                                        }
                                                     }
-                                                }
-                                                entertainmentViewModel?.refreshAll()
-                                                adminViewModel.refreshServerMetrics()
-                                                isPushingOneTapUpdate = false
-                                                syncRes.onSuccess { ver ->
-                                                    adminViewModel.recordLivePushActivity(
-                                                        versionLabel = "#$ver",
-                                                        details = "$note$apkMsg"
-                                                    )
-                                                    snackbarHostState.showSnackbar(
-                                                        "Update #$ver pushed to all installed devices!$apkMsg"
-                                                    )
-                                                }.onFailure { err ->
-                                                    snackbarHostState.showSnackbar(
-                                                        err.localizedMessage ?: "Failed to push update"
-                                                    )
+                                                    adminViewModel.refreshServerMetrics()
+                                                    syncRes.onSuccess { ver ->
+                                                        adminViewModel.recordLivePushActivity(
+                                                            versionLabel = "#$ver",
+                                                            details = "$note$apkMsg"
+                                                        )
+                                                        snackbarHostState.showSnackbar(
+                                                            "Update #$ver pushed to all installed devices!$apkMsg"
+                                                        )
+                                                    }.onFailure { err ->
+                                                        snackbarHostState.showSnackbar(
+                                                            err.localizedMessage ?: "Failed to push update"
+                                                        )
+                                                    }
+                                                } finally {
+                                                    isPushingOneTapUpdate = false
                                                 }
                                             }
                                         },
@@ -753,17 +800,20 @@ fun AdminDashboardScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    StatCard("Total Records", "$totalRecordsDisplay", ElectricBlue, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "All"; channelSearch = "" })
-                                    StatCard("Working / Live", "$liveActiveDisplay", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "working"; channelSearch = "" })
+                                    StatCard("Total Records", "$totalRecordsDisplay", ElectricBlue, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "All"; channelSearch = "" })
+                                    StatCard("Working / Live", "$liveActiveDisplay", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "working"; channelSearch = "" })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
                                     val freeCount = remember(allLoadedChannels) { allLoadedChannels.count { it.isLivePlayable && !it.isPaid } }
-                                    val paidCount = remember(allLoadedChannels) { allLoadedChannels.count { it.isPaid || it.isAuthRequired || it.isHttp403 } }
-                                    StatCard("Free Playable", "$freeCount", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "free"; channelSearch = "" })
-                                    StatCard("Paid / Auth Req", "$paidCount", if (paidCount > 0) AmberWarning else SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "paid"; channelSearch = "" })
+                                    val paidCount = remember(allLoadedChannels, localStats) {
+                                        if (localStats.isSeeded) localStats.authRequiredChannels
+                                        else allLoadedChannels.count { it.isPaid || it.isAuthRequired || it.isHttp403 }.toLong()
+                                    }
+                                    StatCard("Free Playable", "$freeCount", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "free"; channelSearch = "" })
+                                    StatCard("Paid / Auth Req", "$paidCount", if (paidCount > 0L) AmberWarning else SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "paid"; channelSearch = "" })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -771,22 +821,22 @@ fun AdminDashboardScreen(
                                 ) {
                                     val dirOnlyCount = remember(allLoadedChannels) { allLoadedChannels.count { it.isDirectoryOnly } }
                                     val offlineTotal = (brokenDisplay + invalidUrlDisplay).toString()
-                                    StatCard("Directory Only", "$dirOnlyCount", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "directory_only"; channelSearch = "" })
-                                    StatCard("Broken + Invalid", offlineTotal, if (brokenDisplay + invalidUrlDisplay > 0L) LivePulseRed else EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "offline"; channelSearch = "" })
+                                    StatCard("Directory Only", "$dirOnlyCount", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "directory_only"; channelSearch = "" })
+                                    StatCard("Broken + Invalid", offlineTotal, if (brokenDisplay + invalidUrlDisplay > 0L) LivePulseRed else EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "offline"; channelSearch = "" })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    StatCard("Direct HLS", "${overviewSnapshot.globalDirectHls}", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "direct_hls"; channelSearch = "" })
-                                    StatCard("YouTube Live", "${overviewSnapshot.globalYoutubeLive}", ElectricBlueBright, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "youtube"; channelSearch = "" })
+                                    StatCard("Direct HLS", "${overviewSnapshot.globalDirectHls}", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "direct_hls"; channelSearch = "" })
+                                    StatCard("YouTube Live", "${overviewSnapshot.globalYoutubeLive}", ElectricBlueBright, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "youtube"; channelSearch = "" })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    StatCard("YT VOD / Offline", "${overviewSnapshot.globalYoutubeVodOffline}", AmberWarning, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "vod_offline"; channelSearch = "" })
-                                    StatCard("Unverified", "$unverifiedDisplay", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 4; channelStatusFilter = "unverified"; channelSearch = "" })
+                                    StatCard("YT VOD / Offline", "${overviewSnapshot.globalYoutubeVodOffline}", AmberWarning, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "vod_offline"; channelSearch = "" })
+                                    StatCard("Unverified", "$unverifiedDisplay", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 5; channelStatusFilter = "unverified"; channelSearch = "" })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -811,14 +861,14 @@ fun AdminDashboardScreen(
                                         "$pendingVerificationCount",
                                         SoftPurple,
                                         Modifier.weight(1f).testTag("admin_stat_pending_verification"),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "pending_verification"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "pending_verification"; channelSearch = "" }
                                     )
                                     StatCard(
                                         "Metadata Only",
                                         "$metadataOnlyCount",
                                         ElectricBlueBright,
                                         Modifier.weight(1f).testTag("admin_stat_metadata_only"),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "metadata_only"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "metadata_only"; channelSearch = "" }
                                     )
                                 }
                                 Row(
@@ -846,8 +896,9 @@ fun AdminDashboardScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    val geoRestrictedCount = remember(allLoadedChannels) {
-                                        allLoadedChannels.count { it.isRegionRestricted }
+                                    val geoRestrictedCount = remember(allLoadedChannels, localStats) {
+                                        if (localStats.isSeeded) localStats.geoRestrictedChannels
+                                        else allLoadedChannels.count { it.isRegionRestricted }.toLong()
                                     }
                                     val failedImportsDisplay = maxOf(fullSyncState.failedImports, effectiveImportHistory.failedImportsCount)
                                     StatCard(
@@ -862,7 +913,7 @@ fun AdminDashboardScreen(
                                         "$geoRestrictedCount",
                                         if (geoRestrictedCount > 0) AmberWarning else EmeraldOnline,
                                         Modifier.weight(1f).testTag("admin_stat_geo_restricted"),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "geo_restricted"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "geo_restricted"; channelSearch = "" }
                                     )
                                 }
                                 Row(
@@ -874,14 +925,14 @@ fun AdminDashboardScreen(
                                         "$authReqDisplay",
                                         if (authReqDisplay > 0L) AmberWarning else EmeraldOnline,
                                         Modifier.weight(1f),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "auth_required"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "auth_required"; channelSearch = "" }
                                     )
                                     StatCard(
                                         "Temp Unavailable",
                                         "${overviewSnapshot.globalTempUnavailable}",
                                         if (overviewSnapshot.globalTempUnavailable > 0L) LivePulseRed else EmeraldOnline,
                                         Modifier.weight(1f),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "temp_unavailable"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "temp_unavailable"; channelSearch = "" }
                                     )
                                 }
                                 Row(
@@ -893,14 +944,14 @@ fun AdminDashboardScreen(
                                         "$brokenDisplay",
                                         if (brokenDisplay > 0L) LivePulseRed else EmeraldOnline,
                                         Modifier.weight(1f),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "broken"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "broken"; channelSearch = "" }
                                     )
                                     StatCard(
                                         "Invalid URL",
                                         "$invalidUrlDisplay",
                                         if (invalidUrlDisplay > 0L) LivePulseRed else EmeraldOnline,
                                         Modifier.weight(1f),
-                                        onClick = { selectedTab = 4; channelStatusFilter = "invalid_url"; channelSearch = "" }
+                                        onClick = { selectedTab = 5; channelStatusFilter = "invalid_url"; channelSearch = "" }
                                     )
                                 }
                                 Row(
@@ -927,15 +978,15 @@ fun AdminDashboardScreen(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    StatCard("Countries", "$countriesDisplay", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 6 })
-                                    StatCard("Categories", "$categoriesDisplay", ElectricBlueBright, Modifier.weight(1f), onClick = { selectedTab = 5 })
+                                    StatCard("Countries", "$countriesDisplay", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 7 })
+                                    StatCard("Categories", "$categoriesDisplay", ElectricBlueBright, Modifier.weight(1f), onClick = { selectedTab = 6 })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(12.dp)
                                 ) {
-                                    StatCard("Registered Users", "${stats.totalUsers}", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 7 })
-                                    StatCard("Total Views", "${stats.totalViews}", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 4 })
+                                    StatCard("Registered Users", "${stats.totalUsers}", SoftPurple, Modifier.weight(1f), onClick = { selectedTab = 8 })
+                                    StatCard("Total Views", "${stats.totalViews}", EmeraldOnline, Modifier.weight(1f), onClick = { selectedTab = 5 })
                                 }
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -949,7 +1000,7 @@ fun AdminDashboardScreen(
                                     ) {
                                         Icon(Icons.Filled.PhoneAndroid, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.size(6.dp))
-                                        Text("Device QA")
+                                        Text("Device QA", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                     Button(
                                         onClick = { showExportReportDialog = true },
@@ -960,7 +1011,7 @@ fun AdminDashboardScreen(
                                     ) {
                                         Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
                                         Spacer(modifier = Modifier.size(6.dp))
-                                        Text("Export Report")
+                                        Text("Export Report", maxLines = 1, overflow = TextOverflow.Ellipsis)
                                     }
                                 }
                                 OutlinedButton(
@@ -985,7 +1036,11 @@ fun AdminDashboardScreen(
                                         modifier = Modifier.size(18.dp)
                                     )
                                     Spacer(modifier = Modifier.size(8.dp))
-                                    Text("Publish App Update (No Uninstall Required)")
+                                    Text(
+                                        "Publish App Update (No Uninstall)",
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
                                 }
                             }
                         }
@@ -1196,7 +1251,7 @@ fun AdminDashboardScreen(
 
                                     Button(
                                         enabled = !isBusy,
-                                        onClick = { adminViewModel.syncGlobalAllCountries(maxPerCountry = 250, maxTotalChannels = 30_000) },
+                                        onClick = { adminViewModel.syncGlobalAllCountries(maxPerCountry = 1000, maxTotalChannels = 30_000) },
                                         colors = ButtonDefaults.buttonColors(containerColor = SoftPurple),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
@@ -1481,9 +1536,10 @@ fun AdminDashboardScreen(
                                         onExpandedChange = { syncCountryExpanded = !syncCountryExpanded }
                                     ) {
                                         OutlinedTextField(
-                                            value = "${selectedSyncCountry.flagEmoji} ${selectedSyncCountry.name} (${selectedSyncCountry.code})",
+                                            value = "${selectedSyncCountry.flagEmoji} ${selectedSyncCountry.code} • ${selectedSyncCountry.bilingualDisplayName()}",
                                             onValueChange = {},
                                             readOnly = true,
+                                            singleLine = true,
                                             label = { Text("Select Country to Sync") },
                                             trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded = syncCountryExpanded) },
                                             modifier = Modifier
@@ -1497,7 +1553,13 @@ fun AdminDashboardScreen(
                                         ) {
                                             syncCountriesList.forEach { country ->
                                                 DropdownMenuItem(
-                                                    text = { Text("${country.flagEmoji} ${country.name} (${country.code})") },
+                                                    text = {
+                                                        Text(
+                                                            "${country.flagEmoji} ${country.code} • ${country.bilingualDisplayName()}",
+                                                            maxLines = 2,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    },
                                                     onClick = {
                                                         selectedSyncCountry = country
                                                         syncCountryExpanded = false
@@ -1700,36 +1762,6 @@ fun AdminDashboardScreen(
                                 onOpenReport = { showBdHealthReportDialog = true },
                                 onExportReport = { showExportReportDialog = true }
                             )
-                        }
-
-                        // 1b. Unified Global Content Health & Audit Monitor
-                        if (entertainmentViewModel != null) {
-                            item {
-                                val globalAuditReport by entertainmentViewModel.globalAuditReport.collectAsStateWithLifecycle()
-                                val tmdbMissingReport by entertainmentViewModel.tmdbMissingReport.collectAsStateWithLifecycle()
-                                val isRunningAudit by entertainmentViewModel.isRunningAudit.collectAsStateWithLifecycle()
-
-                                LaunchedEffect(allLoadedChannels.size) {
-                                    if (globalAuditReport == null && allLoadedChannels.isNotEmpty() && !isRunningAudit) {
-                                        entertainmentViewModel.runGlobalContentAudit(
-                                            channels = allLoadedChannels,
-                                            probeTmdb = false
-                                        )
-                                    }
-                                }
-
-                                GlobalContentHealthMonitorCard(
-                                    report = globalAuditReport,
-                                    missingReport = tmdbMissingReport,
-                                    isRunning = isRunningAudit,
-                                    onRunAudit = { probeTmdb ->
-                                        entertainmentViewModel.runGlobalContentAudit(
-                                            channels = allLoadedChannels,
-                                            probeTmdb = probeTmdb
-                                        )
-                                    }
-                                )
-                            }
                         }
 
                         // 2. Real Playback Verification Queue Control Panel
@@ -1938,13 +1970,15 @@ fun AdminDashboardScreen(
                 4 -> {
                     AdminDiagnosticsTab(
                         adminViewModel = adminViewModel,
-                        entertainmentViewModel = entertainmentViewModel,
                         onExportReport = { showExportReportDialog = true }
                     )
                 }
 
                 // 5: CHANNELS
                 5 -> {
+                    LaunchedEffect(channelSearch, channelStatusFilter, localStats.totalChannels) {
+                        adminViewModel.searchAdminChannels(channelSearch, channelStatusFilter)
+                    }
                     val statusFilters = listOf(
                         "All",
                         "working",
@@ -1968,50 +2002,86 @@ fun AdminDashboardScreen(
                         "invalid_url",
                         "disabled"
                     )
-                    val filteredChannels = remember(allLoadedChannels, channelSearch, channelStatusFilter) {
-                        val q = channelSearch.trim()
-                        allLoadedChannels.filter { ch ->
-                            val matchStatus = when (channelStatusFilter) {
-                                "All" -> true
-                                "working" -> ch.isLivePlayable
-                                "verified_working" -> ch.advancedStatusLabel() == "VERIFIED WORKING"
-                                "pending_verification" -> ch.isPendingVerification
-                                "metadata_only" -> ch.isMetadataOnly
-                                "geo_restricted" -> ch.isRegionRestricted
-                                "direct_hls" -> ch.isLivePlayable && !ch.isYouTubeEmbed
-                                "youtube" -> ch.isLivePlayable && ch.isYouTubeEmbed
-                                "vod_offline" -> !ch.isLivePlayable && ch.hasOfficialYouTubeChannel
-                                "free" -> ch.isLivePlayable && !ch.isPaid
-                                "paid" -> ch.isPaid || ch.isAuthRequired || ch.isHttp403
-                                "directory_only" -> ch.isDirectoryOnly
-                                "unverified" -> ch.isUnverified
-                                "http_404" -> ch.isHttp404
-                                "http_403" -> ch.isHttp403
-                                "auth_required" -> ch.isAuthRequired
-                                "temp_unavailable" -> ch.isTempUnavailable
-                                "broken" -> ch.status.equals("broken", ignoreCase = true)
-                                "offline" -> ch.status.equals("broken", ignoreCase = true) || ch.isInvalidUrl
-                                "invalid_url" -> ch.isInvalidUrl
-                                "disabled" -> ch.status.equals("disabled", ignoreCase = true)
-                                else -> ch.status.equals(channelStatusFilter, ignoreCase = true)
+                    val useRoomPaged = localStats.isSeeded
+                    val filteredChannels = remember(allLoadedChannels, channelSearch, channelStatusFilter, useRoomPaged) {
+                        if (useRoomPaged) emptyList()
+                        else {
+                            val q = channelSearch.trim()
+                            val matchingCodes = if (q.isEmpty()) emptySet() else WorldCountriesCatalog.findCountryCodesMatchingQuery(q)
+                            allLoadedChannels.filter { ch ->
+                                val matchStatus = when (channelStatusFilter) {
+                                    "All" -> true
+                                    "working" -> ch.isLivePlayable
+                                    "verified_working" -> ch.advancedStatusLabel() == "VERIFIED WORKING"
+                                    "pending_verification" -> ch.isPendingVerification
+                                    "metadata_only" -> ch.isMetadataOnly
+                                    "geo_restricted" -> ch.isRegionRestricted
+                                    "direct_hls" -> ch.isLivePlayable && !ch.isYouTubeEmbed
+                                    "youtube" -> ch.isLivePlayable && ch.isYouTubeEmbed
+                                    "vod_offline" -> !ch.isLivePlayable && ch.hasOfficialYouTubeChannel
+                                    "free" -> ch.isLivePlayable && !ch.isPaid
+                                    "paid" -> ch.isPaid || ch.isAuthRequired || ch.isHttp403
+                                    "directory_only" -> ch.isDirectoryOnly
+                                    "unverified" -> ch.isUnverified
+                                    "http_404" -> ch.isHttp404
+                                    "http_403" -> ch.isHttp403
+                                    "auth_required" -> ch.isAuthRequired
+                                    "temp_unavailable" -> ch.isTempUnavailable
+                                    "broken" -> ch.status.equals("broken", ignoreCase = true)
+                                    "offline" -> ch.status.equals("broken", ignoreCase = true) || ch.isInvalidUrl
+                                    "invalid_url" -> ch.isInvalidUrl
+                                    "disabled" -> ch.status.equals("disabled", ignoreCase = true)
+                                    else -> ch.status.equals(channelStatusFilter, ignoreCase = true)
+                                }
+                                val matchQuery = q.isEmpty() ||
+                                    ch.name.contains(q, ignoreCase = true) ||
+                                    ch.countryCode.contains(q, ignoreCase = true) ||
+                                    ch.countryName.contains(q, ignoreCase = true) ||
+                                    ch.language.contains(q, ignoreCase = true) ||
+                                    ch.category.contains(q, ignoreCase = true) ||
+                                    ch.streamFormat.contains(q, ignoreCase = true) ||
+                                    ch.accessType.contains(q, ignoreCase = true) ||
+                                    ch.playbackType.contains(q, ignoreCase = true) ||
+                                    ch.description.contains(q, ignoreCase = true) ||
+                                    ch.networkType.contains(q, ignoreCase = true) ||
+                                    ch.source.contains(q, ignoreCase = true) ||
+                                    (matchingCodes.isNotEmpty() && ch.countryCode.uppercase() in matchingCodes)
+                                matchStatus && matchQuery
                             }
-                            val matchQuery = q.isEmpty() ||
-                                ch.name.contains(q, ignoreCase = true) ||
-                                ch.countryCode.contains(q, ignoreCase = true) ||
-                                ch.countryName.contains(q, ignoreCase = true) ||
-                                ch.language.contains(q, ignoreCase = true) ||
-                                ch.category.contains(q, ignoreCase = true) ||
-                                ch.streamFormat.contains(q, ignoreCase = true) ||
-                                ch.accessType.contains(q, ignoreCase = true) ||
-                                ch.playbackType.contains(q, ignoreCase = true) ||
-                                ch.description.contains(q, ignoreCase = true) ||
-                                ch.networkType.contains(q, ignoreCase = true) ||
-                                ch.source.contains(q, ignoreCase = true)
-                            matchStatus && matchQuery
+                        }
+                    }
+
+                    val displayedChannels = if (useRoomPaged) {
+                        adminPagedChannels.items
+                    } else {
+                        filteredChannels.take(visibleAdminChannelsCount)
+                    }
+                    val adminListState = androidx.compose.foundation.lazy.rememberLazyListState()
+                    val shouldLoadMoreAdminRoom by remember(
+                        useRoomPaged,
+                        adminPagedChannels.items.size,
+                        adminPagedChannels.hasMore,
+                        adminPagedChannels.isLoading
+                    ) {
+                        derivedStateOf {
+                            if (!useRoomPaged || !adminPagedChannels.hasMore || adminPagedChannels.isLoading || adminPagedChannels.items.isEmpty()) {
+                                false
+                            } else {
+                                val layoutInfo = adminListState.layoutInfo
+                                val lastVisible = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+                                val totalItems = layoutInfo.totalItemsCount
+                                totalItems > 0 && lastVisible >= (totalItems - 6).coerceAtLeast(0)
+                            }
+                        }
+                    }
+                    LaunchedEffect(shouldLoadMoreAdminRoom) {
+                        if (shouldLoadMoreAdminRoom) {
+                            adminViewModel.loadMoreAdminChannels()
                         }
                     }
 
                     LazyColumn(
+                        state = adminListState,
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -2020,7 +2090,7 @@ fun AdminDashboardScreen(
                                 value = channelSearch,
                                 onValueChange = { channelSearch = it },
                                 modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text("Search ${allLoadedChannels.size} loaded / $totalRecordsDisplay total...") },
+                                placeholder = { Text("Search all $totalRecordsDisplay channels (EN / বাংলা)...") },
                                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                                 trailingIcon = {
                                     if (channelSearch.isNotEmpty()) {
@@ -2033,31 +2103,44 @@ fun AdminDashboardScreen(
                                 shape = RoundedCornerShape(14.dp)
                             )
                         }
-                        item {
-                            val statusCounts = remember(allLoadedChannels) {
-                                mapOf(
-                                    "All" to allLoadedChannels.size,
-                                    "working" to allLoadedChannels.count { it.isLivePlayable },
-                                    "verified_working" to allLoadedChannels.count { it.advancedStatusLabel() == "VERIFIED WORKING" },
-                                    "pending_verification" to allLoadedChannels.count { it.isPendingVerification },
-                                    "metadata_only" to allLoadedChannels.count { it.isMetadataOnly },
-                                    "geo_restricted" to allLoadedChannels.count { it.isRegionRestricted },
-                                    "direct_hls" to allLoadedChannels.count { it.isLivePlayable && !it.isYouTubeEmbed },
-                                    "youtube" to allLoadedChannels.count { it.isLivePlayable && it.isYouTubeEmbed },
-                                    "vod_offline" to allLoadedChannels.count { !it.isLivePlayable && it.hasOfficialYouTubeChannel },
-                                    "free" to allLoadedChannels.count { it.isLivePlayable && !it.isPaid },
-                                    "paid" to allLoadedChannels.count { it.isPaid || it.isAuthRequired || it.isHttp403 },
-                                    "directory_only" to allLoadedChannels.count { it.isDirectoryOnly },
-                                    "unverified" to allLoadedChannels.count { it.isUnverified },
-                                    "http_404" to allLoadedChannels.count { it.isHttp404 },
-                                    "http_403" to allLoadedChannels.count { it.isHttp403 },
-                                    "auth_required" to allLoadedChannels.count { it.isAuthRequired },
-                                    "temp_unavailable" to allLoadedChannels.count { it.isTempUnavailable },
-                                    "broken" to allLoadedChannels.count { it.status.equals("broken", ignoreCase = true) },
-                                    "offline" to allLoadedChannels.count { it.status.equals("broken", ignoreCase = true) || it.isInvalidUrl },
-                                    "invalid_url" to allLoadedChannels.count { it.isInvalidUrl },
-                                    "disabled" to allLoadedChannels.count { it.status.equals("disabled", ignoreCase = true) }
+                        if (useRoomPaged) {
+                            item {
+                                Text(
+                                    text = "Showing ${displayedChannels.size} of ${adminPagedChannels.totalMatching} matching channels in Room SQLite",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = ElectricBlueBright
                                 )
+                            }
+                        }
+                        item {
+                            val statusCounts = remember(allLoadedChannels, adminStatusCounts, useRoomPaged) {
+                                if (useRoomPaged && adminStatusCounts.isNotEmpty()) {
+                                    adminStatusCounts
+                                } else {
+                                    mapOf(
+                                        "All" to allLoadedChannels.size,
+                                        "working" to allLoadedChannels.count { it.isLivePlayable },
+                                        "verified_working" to allLoadedChannels.count { it.advancedStatusLabel() == "VERIFIED WORKING" },
+                                        "pending_verification" to allLoadedChannels.count { it.isPendingVerification },
+                                        "metadata_only" to allLoadedChannels.count { it.isMetadataOnly },
+                                        "geo_restricted" to allLoadedChannels.count { it.isRegionRestricted },
+                                        "direct_hls" to allLoadedChannels.count { it.isLivePlayable && !it.isYouTubeEmbed },
+                                        "youtube" to allLoadedChannels.count { it.isLivePlayable && it.isYouTubeEmbed },
+                                        "vod_offline" to allLoadedChannels.count { !it.isLivePlayable && it.hasOfficialYouTubeChannel },
+                                        "free" to allLoadedChannels.count { it.isLivePlayable && !it.isPaid },
+                                        "paid" to allLoadedChannels.count { it.isPaid || it.isAuthRequired || it.isHttp403 },
+                                        "directory_only" to allLoadedChannels.count { it.isDirectoryOnly },
+                                        "unverified" to allLoadedChannels.count { it.isUnverified },
+                                        "http_404" to allLoadedChannels.count { it.isHttp404 },
+                                        "http_403" to allLoadedChannels.count { it.isHttp403 },
+                                        "auth_required" to allLoadedChannels.count { it.isAuthRequired },
+                                        "temp_unavailable" to allLoadedChannels.count { it.isTempUnavailable },
+                                        "broken" to allLoadedChannels.count { it.status.equals("broken", ignoreCase = true) },
+                                        "offline" to allLoadedChannels.count { it.status.equals("broken", ignoreCase = true) || it.isInvalidUrl },
+                                        "invalid_url" to allLoadedChannels.count { it.isInvalidUrl },
+                                        "disabled" to allLoadedChannels.count { it.status.equals("disabled", ignoreCase = true) }
+                                    )
+                                }
                             }
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 items(statusFilters) { st ->
@@ -2107,87 +2190,142 @@ fun AdminDashboardScreen(
                             }
                         }
 
-                        items(filteredChannels.take(visibleAdminChannelsCount), key = { it.id }) { channel ->
+                        items(displayedChannels, key = { it.id }) { channel ->
                             Card(
                                 shape = MaterialTheme.shapes.medium,
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(12.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    ChannelLogoAvatar(logoUrl = channel.logoUrl, channelName = channel.name, size = 48.dp)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = channel.name,
-                                            style = MaterialTheme.typography.titleSmall,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                        Text(
-                                            text = buildString {
-                                                append("${channel.countryCode} • ${channel.language} • ${channel.granularStatusLabel()}")
-                                                if (!channel.isLivePlayable && channel.healthError.isNotBlank()) {
-                                                    append(" • ${channel.healthError}")
-                                                }
-                                            },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = when {
-                                                channel.isLivePlayable -> EmeraldOnline
-                                                channel.isHttp404 || channel.isInvalidUrl || channel.isTempUnavailable -> LivePulseRed
-                                                channel.isHttp403 || channel.isAuthRequired -> AmberWarning
-                                                channel.isUnverified -> SoftPurple
-                                                else -> MaterialTheme.colorScheme.onSurfaceVariant
-                                            },
-                                            maxLines = 2,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-                                    }
-                                    if (channel.streamUrl.isNotBlank() ||
-                                        (channel.isYouTubeEmbed && (channel.hasYouTubeLiveVideo || channel.hasOfficialYouTubeChannel))
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        IconButton(
-                                            enabled = !isBusy,
-                                            onClick = { adminViewModel.recheckSingleChannel(channel) },
-                                            modifier = Modifier.testTag("admin_retest_${channel.id}")
+                                        ChannelLogoAvatar(logoUrl = channel.logoUrl, channelName = channel.name, size = 48.dp)
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Icon(Icons.Filled.Refresh, contentDescription = "Re-test stream", tint = EmeraldOnline)
-                                        }
-                                    }
-                                    Switch(
-                                        checked = channel.status == ChannelStatus.ACTIVE.value,
-                                        enabled = !isBusy,
-                                        onCheckedChange = { adminViewModel.toggleChannelStatus(channel, it) }
-                                    )
-                                    IconButton(
-                                        enabled = !isBusy,
-                                        onClick = {
-                                            editingChannel = channel
-                                            showChannelDialog = true
-                                        }
-                                    ) {
-                                        Icon(Icons.Filled.Edit, contentDescription = "Edit channel", tint = ElectricBlueBright)
-                                    }
-                                    IconButton(
-                                        enabled = !isBusy,
-                                        onClick = {
-                                            pendingDelete = Triple(
-                                                "Delete Channel?",
-                                                "Permanently remove \"${channel.name}\" from the global catalog?",
-                                                { adminViewModel.deleteChannel(channel.id) }
+                                            Text(
+                                                text = channel.name,
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = buildString {
+                                                    if (channel.countryFlag.isNotBlank()) append("${channel.countryFlag} ")
+                                                    if (channel.countryCode.isNotBlank()) append("${channel.countryCode} • ")
+                                                    append(channel.bilingualCountryName())
+                                                    if (channel.language.isNotBlank()) append(" • ${channel.language}")
+                                                },
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            val runtimeSt = com.example.playback.PlaybackRuntimeState.runtimeStatusFor(channel.id)
+                                            val diagLabel = channel.diagnosticStatusLabel(runtimeSt?.name)
+                                            val diagReason = channel.diagnosticStatusReason()
+                                            Text(
+                                                text = buildString {
+                                                    append(diagLabel)
+                                                    if (diagReason.isNotBlank() && diagReason != diagLabel) {
+                                                        append(" • $diagReason")
+                                                    }
+                                                },
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = when (diagLabel) {
+                                                    "Working" -> EmeraldOnline
+                                                    "Buffering" -> ElectricBlueBright
+                                                    "Broken Stream" -> LivePulseRed
+                                                    "Unsupported Format", "Unavailable" -> AmberWarning
+                                                    "Not Tested" -> SoftPurple
+                                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                                },
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.End
                                     ) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete channel", tint = LivePulseRed)
+                                        Text(
+                                            text = if (channel.status == ChannelStatus.ACTIVE.value) "Active" else "Disabled",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (channel.status == ChannelStatus.ACTIVE.value) EmeraldOnline
+                                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (channel.streamUrl.isNotBlank() ||
+                                            (channel.isYouTubeEmbed && (channel.hasYouTubeLiveVideo || channel.hasOfficialYouTubeChannel))
+                                        ) {
+                                            IconButton(
+                                                enabled = !isBusy,
+                                                onClick = { adminViewModel.recheckSingleChannel(channel) },
+                                                modifier = Modifier.testTag("admin_retest_${channel.id}")
+                                            ) {
+                                                Icon(Icons.Filled.Refresh, contentDescription = "Re-test stream", tint = EmeraldOnline)
+                                            }
+                                        }
+                                        Switch(
+                                            checked = channel.status == ChannelStatus.ACTIVE.value,
+                                            enabled = !isBusy,
+                                            onCheckedChange = { adminViewModel.toggleChannelStatus(channel, it) },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        )
+                                        IconButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                editingChannel = channel
+                                                showChannelDialog = true
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Edit, contentDescription = "Edit channel", tint = ElectricBlueBright)
+                                        }
+                                        IconButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                pendingDelete = Triple(
+                                                    "Delete Channel?",
+                                                    "Permanently remove \"${channel.name}\" from the global catalog?",
+                                                    { adminViewModel.deleteChannel(channel.id) }
+                                                )
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Delete, contentDescription = "Delete channel", tint = LivePulseRed)
+                                        }
                                     }
                                 }
                             }
                         }
-                        if (visibleAdminChannelsCount < filteredChannels.size) {
+                        if (useRoomPaged && adminPagedChannels.hasMore) {
+                            val remaining = (adminPagedChannels.totalMatching - displayedChannels.size).coerceAtLeast(0)
+                            item {
+                                OutlinedButton(
+                                    enabled = !adminPagedChannels.isLoading,
+                                    onClick = { adminViewModel.loadMoreAdminChannels() },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("admin_channels_load_more")
+                                ) {
+                                    Text(
+                                        if (adminPagedChannels.isLoading) "Loading next channels from Room DB..."
+                                        else "Load More (+${minOf(80, remaining)} / $remaining remaining)"
+                                    )
+                                }
+                            }
+                        } else if (!useRoomPaged && visibleAdminChannelsCount < filteredChannels.size) {
                             item {
                                 val remaining = filteredChannels.size - visibleAdminChannelsCount
                                 Row(
@@ -2213,7 +2351,7 @@ fun AdminDashboardScreen(
                                 }
                             }
                         }
-                        if (hasMoreCloudPages && totalRecordsDisplay > allLoadedChannels.size) {
+                        if (!quotaStatus.isPaused && hasMoreCloudPages && totalRecordsDisplay > allLoadedChannels.size) {
                             item {
                                 Button(
                                     enabled = !isLoadingMoreCloud && !isBusy,
@@ -2277,11 +2415,18 @@ fun AdminDashboardScreen(
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
-                                        Text(cat.name, style = MaterialTheme.typography.titleSmall)
+                                        Text(
+                                            cat.name,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
                                         Text(
                                             "${cat.bengaliName} • ${cat.status}",
                                             style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
                                         )
                                     }
                                     IconButton(
@@ -2319,6 +2464,7 @@ fun AdminDashboardScreen(
                         if (q.isEmpty()) countries
                         else countries.filter {
                             it.name.contains(q, ignoreCase = true) ||
+                                it.effectiveBengaliName().contains(q, ignoreCase = true) ||
                                 it.nativeName.contains(q, ignoreCase = true) ||
                                 it.code.contains(q, ignoreCase = true) ||
                                 it.region.contains(q, ignoreCase = true)
@@ -2333,7 +2479,7 @@ fun AdminDashboardScreen(
                                 value = countrySearch,
                                 onValueChange = { countrySearch = it },
                                 modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text("Search ${countries.size} countries or ISO code...") },
+                                placeholder = { Text("Search ${countries.size} countries (EN / বাংলা / ISO)...") },
                                 leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
                                 trailingIcon = {
                                     if (countrySearch.isNotEmpty()) {
@@ -2351,50 +2497,74 @@ fun AdminDashboardScreen(
                                 shape = MaterialTheme.shapes.medium,
                                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
                             ) {
-                                Row(
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(14.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
-                                    Text(country.flagEmoji, style = MaterialTheme.typography.titleLarge)
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text("${country.name} (${country.code})", style = MaterialTheme.typography.titleSmall)
-                                        Text(
-                                            "${country.region} • ${country.status}",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    OutlinedButton(
-                                        enabled = !isBusy,
-                                        onClick = {
-                                            adminViewModel.syncCountryFromPublicDirectory(country.code, includePending = true)
-                                        }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                                     ) {
-                                        Text("Sync")
-                                    }
-                                    IconButton(
-                                        enabled = !isBusy,
-                                        onClick = {
-                                            editingCountry = country
-                                            showCountryDialog = true
-                                        }
-                                    ) {
-                                        Icon(Icons.Filled.Edit, contentDescription = "Edit country", tint = ElectricBlueBright)
-                                    }
-                                    IconButton(
-                                        enabled = !isBusy,
-                                        onClick = {
-                                            pendingDelete = Triple(
-                                                "Delete Country?",
-                                                "Permanently remove \"${country.name} (${country.code})\" from the country directory?",
-                                                { adminViewModel.deleteCountry(country.id) }
+                                        Text(country.flagEmoji, style = MaterialTheme.typography.headlineSmall)
+                                        Column(
+                                            modifier = Modifier.weight(1f),
+                                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            Text(
+                                                text = country.bilingualDisplayName(),
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                maxLines = 2,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            Text(
+                                                text = "${country.code} • ${country.region} • ${country.status}",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
                                             )
                                         }
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.End
                                     ) {
-                                        Icon(Icons.Filled.Delete, contentDescription = "Delete country", tint = LivePulseRed)
+                                        OutlinedButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                adminViewModel.syncCountryFromPublicDirectory(country.code, includePending = true)
+                                            },
+                                            modifier = Modifier.minimumInteractiveComponentSize()
+                                        ) {
+                                            Text("Sync ${country.code}", maxLines = 1)
+                                        }
+                                        Spacer(modifier = Modifier.weight(1f))
+                                        IconButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                editingCountry = country
+                                                showCountryDialog = true
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Edit, contentDescription = "Edit country", tint = ElectricBlueBright)
+                                        }
+                                        IconButton(
+                                            enabled = !isBusy,
+                                            onClick = {
+                                                pendingDelete = Triple(
+                                                    "Delete Country?",
+                                                    "Permanently remove \"${country.name} (${country.code})\" from the country directory?",
+                                                    { adminViewModel.deleteCountry(country.id) }
+                                                )
+                                            }
+                                        ) {
+                                            Icon(Icons.Filled.Delete, contentDescription = "Delete country", tint = LivePulseRed)
+                                        }
                                     }
                                 }
                             }
@@ -2739,13 +2909,6 @@ fun AdminDashboardScreen(
                         onClearProbeCache = { adminViewModel.clearHealthProbeCache() }
                     )
                 }
-
-                // 10: ENTERTAINMENT MEDIA (Movies, Series, Seasons, Episodes, Cartoons)
-                10 -> {
-                    if (entertainmentViewModel != null) {
-                        AdminMediaTab(entertainmentViewModel = entertainmentViewModel)
-                    }
-                }
             }
         }
     }
@@ -2865,23 +3028,26 @@ fun AdminDashboardScreen(
                 publishUpdateError = null
                 isPublishingUpdate = true
                 coroutineScope.launch {
-                    val result = appUpdateRepository.publishUpdate(info)
-                    isPublishingUpdate = false
-                    result.onSuccess {
-                        currentUpdateConfig = info
-                        preferences.saveUpdateReleaseDefaults(info.updateUrl, info.sha256)
-                        appUpdateRepository.pushLiveSyncUpdate(
-                            versionLabel = info.latestVersionName,
-                            message = info.updateTitle,
-                            updatedBy = connectedAdminEmail
-                        )
-                        publishUpdateError = null
-                        showPublishUpdateDialog = false
-                        snackbarHostState.showSnackbar(
-                            "Update v${info.latestVersionName} (${info.latestVersionCode}) published to all devices!"
-                        )
-                    }.onFailure { err ->
-                        publishUpdateError = err.localizedMessage ?: "Failed to publish update. Check HTTPS link, SHA-256, and admin login."
+                    try {
+                        val result = appUpdateRepository.publishUpdate(info)
+                        result.onSuccess {
+                            currentUpdateConfig = info
+                            preferences.saveUpdateReleaseDefaults(info.updateUrl, info.sha256)
+                            appUpdateRepository.pushLiveSyncUpdate(
+                                versionLabel = info.latestVersionName,
+                                message = info.updateTitle,
+                                updatedBy = connectedAdminEmail
+                            )
+                            publishUpdateError = null
+                            showPublishUpdateDialog = false
+                            snackbarHostState.showSnackbar(
+                                "Update v${info.latestVersionName} (${info.latestVersionCode}) published to all devices!"
+                            )
+                        }.onFailure { err ->
+                            publishUpdateError = err.localizedMessage ?: "Failed to publish update. Check HTTPS link, SHA-256, and admin login."
+                        }
+                    } finally {
+                        isPublishingUpdate = false
                     }
                 }
             }
@@ -2930,8 +3096,21 @@ private fun StatCard(
             modifier = Modifier.padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            Text(text = value, style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.Bold, color = accent)
-            Text(text = label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(
+                text = value,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold,
+                color = accent,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = label,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

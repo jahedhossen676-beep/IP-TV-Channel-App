@@ -207,6 +207,116 @@ class GlobalChannelSyncService(
             return if (upper == "UK") "GB" else upper
         }
 
+        internal data class ProbePayloadVerdict(
+            val isHealthy: Boolean,
+            val errorMessage: String = "",
+            val statusCategory: String = "healthy",
+            val detectedFormat: String = "",
+            val isPermanent: Boolean = false,
+            val isHlsManifest: Boolean = false
+        )
+
+        /**
+         * Classifies an HTTP 2xx stream probe payload honestly:
+         * - Rejects HTML (incl. UTF-8 BOM), JSON error pages, empty bodies, and FLV streams
+         * - Detects HLS (#EXTM3U), DASH (<MPD), MPEG-TS (0x47 sync byte), MP4 (ftyp), WebM/MKV
+         * - Rejects non-media garbage when URL/metadata claims a manifest (HLS/DASH)
+         */
+        internal fun classifyProbePayload(
+            bytes: ByteArray,
+            contentType: String,
+            lowerUrl: String,
+            declaredFormat: String,
+            isManifest: Boolean
+        ): ProbePayloadVerdict {
+            val bytesRead = bytes.size
+            val lowerCt = contentType.lowercase()
+            val preview = if (bytesRead > 0) String(bytes, 0, bytesRead, Charsets.UTF_8) else ""
+            val trimmedPreview = preview.removePrefix("\uFEFF").trimStart()
+            val looksLikeHtmlError = lowerCt.contains("text/html") ||
+                trimmedPreview.startsWith("<!DOCTYPE html", ignoreCase = true) ||
+                trimmedPreview.startsWith("<html", ignoreCase = true)
+            if (looksLikeHtmlError) {
+                return ProbePayloadVerdict(
+                    isHealthy = false,
+                    errorMessage = "Invalid URL: returned web page instead of live stream",
+                    statusCategory = "invalid_url",
+                    isPermanent = true
+                )
+            }
+            if (bytesRead <= 0) {
+                return ProbePayloadVerdict(
+                    isHealthy = false,
+                    errorMessage = "Empty response body (0 bytes)",
+                    statusCategory = "broken"
+                )
+            }
+            val isMpegTs = bytes[0] == 0x47.toByte()
+            val isFlv = (bytesRead >= 3 &&
+                bytes[0] == 'F'.code.toByte() &&
+                bytes[1] == 'L'.code.toByte() &&
+                bytes[2] == 'V'.code.toByte()) ||
+                lowerCt.contains("video/x-flv") ||
+                lowerUrl.substringBefore('?').substringBefore('#').endsWith(".flv")
+            val isMp4Box = bytesRead >= 12 &&
+                bytes[4] == 'f'.code.toByte() &&
+                bytes[5] == 't'.code.toByte() &&
+                bytes[6] == 'y'.code.toByte() &&
+                bytes[7] == 'p'.code.toByte()
+            val isHlsManifest = preview.contains("#EXTM3U", ignoreCase = true)
+            val isDashManifest = preview.contains("<MPD", ignoreCase = true)
+            val isWebmOrMkv = lowerCt.contains("webm") || lowerCt.contains("matroska")
+            val isJsonError = lowerCt.contains("application/json") ||
+                (trimmedPreview.startsWith("{") && !isMpegTs)
+
+            if (isFlv && !isHlsManifest && !isDashManifest) {
+                return ProbePayloadVerdict(
+                    isHealthy = false,
+                    errorMessage = "Unsupported format: Flash Video (FLV) is not natively supported by Android ExoPlayer",
+                    statusCategory = "unsupported_format",
+                    detectedFormat = "FLV",
+                    isPermanent = true
+                )
+            }
+            if (isJsonError && !isHlsManifest && !isDashManifest) {
+                return ProbePayloadVerdict(
+                    isHealthy = false,
+                    errorMessage = "Invalid URL: returned JSON response instead of live stream",
+                    statusCategory = "invalid_url",
+                    isPermanent = true
+                )
+            }
+            val detectedFmt = when {
+                isHlsManifest -> "HLS"
+                isDashManifest -> "DASH"
+                isMpegTs -> "MPEG-TS"
+                isMp4Box || lowerCt.contains("mp4") -> "MP4"
+                lowerCt.contains("webm") -> "WEBM"
+                lowerCt.contains("matroska") -> "MKV"
+                else -> declaredFormat.ifBlank { "OTHER" }
+            }
+            if (isManifest &&
+                !isMpegTs &&
+                !isDashManifest &&
+                !isHlsManifest &&
+                !isMp4Box &&
+                !isWebmOrMkv
+            ) {
+                return ProbePayloadVerdict(
+                    isHealthy = false,
+                    errorMessage = "Invalid manifest header (expected HLS #EXTM3U or DASH MPD)",
+                    statusCategory = "invalid_url",
+                    detectedFormat = detectedFmt,
+                    isPermanent = true
+                )
+            }
+            return ProbePayloadVerdict(
+                isHealthy = true,
+                detectedFormat = detectedFmt,
+                isHlsManifest = isHlsManifest
+            )
+        }
+
         private val fallbackLanguageNames = mapOf(
             "ben" to "Bengali",
             "eng" to "English",
@@ -1000,22 +1110,28 @@ class GlobalChannelSyncService(
     }
 
     /**
-     * Probes live stream URLs concurrently (capped at 6 parallel checks) to detect offline, invalid, or auth-gated streams.
+     * Probes live stream URLs concurrently (capped at 6 global, max 2 per host)
+     * to avoid hammering concentrated CDNs while detecting offline, invalid, or auth-gated streams.
      */
     suspend fun checkStreamsHealth(
         channels: List<Channel>,
         skipCooldownHosts: Boolean = true,
         useCache: Boolean = true
     ): List<StreamHealthCheckResult> = coroutineScope {
-        val semaphore = Semaphore(6)
+        val globalSemaphore = Semaphore(6)
+        val perHostSemaphores = ConcurrentHashMap<String, Semaphore>()
         channels.filter {
             it.streamUrl.isNotBlank() ||
                 (it.isYouTubeEmbed && (it.hasYouTubeLiveVideo || it.hasOfficialYouTubeChannel))
         }
             .map { ch ->
                 async(Dispatchers.IO) {
-                    semaphore.withPermit {
-                        probeSingleStream(ch, respectCooldown = skipCooldownHosts, useCache = useCache)
+                    val hostKey = extractHost(ch.streamUrl.trim()).ifEmpty { "_default" }
+                    val hostSemaphore = perHostSemaphores.computeIfAbsent(hostKey) { Semaphore(2) }
+                    globalSemaphore.withPermit {
+                        hostSemaphore.withPermit {
+                            probeSingleStream(ch, respectCooldown = skipCooldownHosts, useCache = useCache)
+                        }
                     }
                 }
             }
@@ -1075,12 +1191,17 @@ class GlobalChannelSyncService(
             )
         }
 
-        val userAgent = customUserAgent.ifBlank {
-            "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+        val resolvedHeaders = com.example.playback.OfficialBroadcasterIntegration.headersForStreamUri(rawUrl)
+        val effectiveReferer = referer.ifBlank {
+            resolvedHeaders.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value.orEmpty()
+        }
+        val effectiveUserAgent = customUserAgent.ifBlank {
+            resolvedHeaders.entries.firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }?.value
+                ?: "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
         }
 
         if (channel.isYouTubeEmbed || isYouTubeUrl(rawUrl)) {
-            return probeYouTubeStream(channel, rawUrl, isHttps, userAgent).also {
+            return probeYouTubeStream(channel, rawUrl, isHttps, effectiveUserAgent).also {
                 if (useCache) cacheHealthResult(cacheKey, it)
             }
         }
@@ -1088,7 +1209,7 @@ class GlobalChannelSyncService(
         var lastResult: StreamHealthCheckResult? = null
         // Retry once on transient HTTP 5xx or timeout; never retry permanent 4xx or 429
         for (attempt in 0..1) {
-            val result = probeSingleStreamOnce(channel, rawUrl, isHttps, userAgent, referer, host)
+            val result = probeSingleStreamOnce(channel, rawUrl, isHttps, effectiveUserAgent, effectiveReferer, host)
             val isTransient = !result.isHealthy && !result.isPermanent && (
                 result.httpCode in setOf(500, 502, 503, 504) ||
                     result.statusCategory in setOf("timeout", "temporarily_unavailable") ||
@@ -1145,7 +1266,7 @@ class GlobalChannelSyncService(
                             channelName = channel.name,
                             isHealthy = false,
                             errorMessage = "HTTP 429 YouTube rate limit (cooldown activated)",
-                            statusCategory = "broken",
+                            statusCategory = "temporarily_unavailable",
                             httpCode = 429,
                             responseTimeMs = elapsedMs,
                             isHttps = isHttps,
@@ -1212,11 +1333,12 @@ class GlobalChannelSyncService(
                             channelName = channel.name,
                             isHealthy = false,
                             errorMessage = "HTTP 429 YouTube rate limit (cooldown activated)",
-                            statusCategory = "broken",
+                            statusCategory = "temporarily_unavailable",
                             httpCode = 429,
                             responseTimeMs = elapsedMs,
                             isHttps = isHttps,
-                            detectedFormat = "YOUTUBE"
+                            detectedFormat = "YOUTUBE",
+                            isPermanent = false
                         )
                     }
                     if (!watchResp.isSuccessful) {
@@ -1424,15 +1546,17 @@ class GlobalChannelSyncService(
                     val isPerm = code == 404 || code == 410
                     val statusCategory = when {
                         code == 404 || code == 410 -> "http_404"
+                        code == 451 -> "region_restricted"
                         code == 403 -> "http_403"
-                        code == 401 || code == 451 -> "auth_required"
+                        code == 401 -> "auth_required"
                         code == 429 || code in 500..599 -> "temporarily_unavailable"
                         else -> "broken"
                     }
                     val errText = when (code) {
                         404, 410 -> "HTTP $code Not Found (stream path expired or removed)"
+                        451 -> "HTTP 451 Unavailable For Legal Reasons (geo/region restricted)"
                         403 -> "HTTP 403 Forbidden (broadcaster access/token/geo restricted)"
-                        401, 451 -> "HTTP $code (authorization, session token, or legal/region restriction required)"
+                        401 -> "HTTP 401 Unauthorized (authorization or session token required)"
                         429 -> "HTTP 429 Too Many Requests (host cooldown active)"
                         in 500..599 -> "HTTP $code Server temporarily unavailable"
                         else -> "HTTP $code"
@@ -1456,73 +1580,34 @@ class GlobalChannelSyncService(
                 }.getOrDefault(ByteArray(0))
                 val bytesRead = buf.size
                 val preview = if (bytesRead > 0) String(buf, 0, bytesRead, Charsets.UTF_8) else ""
-
-                val looksLikeHtmlError = preview.trimStart().startsWith("<!DOCTYPE html", ignoreCase = true) ||
-                    preview.trimStart().startsWith("<html", ignoreCase = true)
-                if (looksLikeHtmlError) {
+                val verdict = classifyProbePayload(
+                    bytes = buf,
+                    contentType = contentType,
+                    lowerUrl = lowerUrl,
+                    declaredFormat = channel.streamFormat,
+                    isManifest = isManifest
+                )
+                if (!verdict.isHealthy) {
                     return StreamHealthCheckResult(
                         channelId = channel.id,
                         channelName = channel.name,
                         isHealthy = false,
-                        errorMessage = "Invalid URL: returned web page instead of live stream",
-                        statusCategory = "invalid_url",
+                        errorMessage = if (verdict.statusCategory == "broken" && bytesRead <= 0) {
+                            "Empty response body (HTTP $code, 0 bytes)"
+                        } else {
+                            verdict.errorMessage
+                        },
+                        statusCategory = verdict.statusCategory,
                         httpCode = code,
                         responseTimeMs = elapsedMs,
                         isHttps = isHttps,
                         hasCorsHeader = hasCors,
-                        isPermanent = true
+                        detectedFormat = verdict.detectedFormat,
+                        isPermanent = verdict.isPermanent
                     )
                 }
-                if (bytesRead <= 0) {
-                    return StreamHealthCheckResult(
-                        channelId = channel.id,
-                        channelName = channel.name,
-                        isHealthy = false,
-                        errorMessage = "Empty response body (HTTP $code, 0 bytes)",
-                        statusCategory = "broken",
-                        httpCode = code,
-                        responseTimeMs = elapsedMs,
-                        isHttps = isHttps,
-                        hasCorsHeader = hasCors
-                    )
-                }
-                val isMpegTs = buf[0] == 0x47.toByte()
-                val isMp4Box = bytesRead >= 12 &&
-                    buf[4] == 'f'.code.toByte() &&
-                    buf[5] == 't'.code.toByte() &&
-                    buf[6] == 'y'.code.toByte() &&
-                    buf[7] == 'p'.code.toByte()
-                val isHlsManifest = preview.contains("#EXTM3U", ignoreCase = true)
-                val isDashManifest = preview.contains("<MPD", ignoreCase = true)
-                val detectedFmt = when {
-                    isHlsManifest -> "HLS"
-                    isDashManifest -> "DASH"
-                    isMpegTs -> "MPEG-TS"
-                    isMp4Box || contentType.contains("mp4") -> "MP4"
-                    contentType.contains("webm") -> "WEBM"
-                    contentType.contains("matroska") -> "MKV"
-                    else -> channel.streamFormat.ifBlank { "OTHER" }
-                }
-                if (channel.streamFormat == "HLS" &&
-                    !isMpegTs &&
-                    !isDashManifest &&
-                    (contentType.contains("text/plain") || contentType.contains("mpegurl")) &&
-                    !isHlsManifest
-                ) {
-                    return StreamHealthCheckResult(
-                        channelId = channel.id,
-                        channelName = channel.name,
-                        isHealthy = false,
-                        errorMessage = "Invalid HLS playlist header",
-                        statusCategory = "invalid_url",
-                        httpCode = code,
-                        responseTimeMs = elapsedMs,
-                        isHttps = isHttps,
-                        hasCorsHeader = hasCors,
-                        detectedFormat = detectedFmt,
-                        isPermanent = true
-                    )
-                }
+                val detectedFmt = verdict.detectedFormat
+                val isHlsManifest = verdict.isHlsManifest
 
                 // For HLS master playlists, resolve & verify the first variant media playlist
                 if (isHlsManifest && preview.contains("#EXT-X-STREAM-INF", ignoreCase = true)) {
@@ -1549,17 +1634,26 @@ class GlobalChannelSyncService(
                             healthClient.newCall(subReqBuilder.build()).execute().use { subResp ->
                                 val subCode = subResp.code
                                 if (!subResp.isSuccessful) {
-                                    val subCategory = when (subCode) {
-                                        404, 410 -> "http_404"
-                                        403 -> "http_403"
-                                        401, 451 -> "auth_required"
+                                    if (subCode == 429) {
+                                        recordHost429(extractHost(resolvedVariant), subResp.header("Retry-After"))
+                                    }
+                                    val subCategory = when {
+                                        subCode == 404 || subCode == 410 -> "http_404"
+                                        subCode == 451 -> "region_restricted"
+                                        subCode == 403 -> "http_403"
+                                        subCode == 401 -> "auth_required"
+                                        subCode == 429 || subCode in 500..599 -> "temporarily_unavailable"
                                         else -> "broken"
                                     }
                                     return StreamHealthCheckResult(
                                         channelId = channel.id,
                                         channelName = channel.name,
                                         isHealthy = false,
-                                        errorMessage = "HLS variant returned HTTP $subCode",
+                                        errorMessage = if (subCode == 451) {
+                                            "HLS variant HTTP 451 (geo/region restricted)"
+                                        } else {
+                                            "HLS variant returned HTTP $subCode"
+                                        },
                                         statusCategory = subCategory,
                                         httpCode = subCode,
                                         responseTimeMs = elapsedMs,
@@ -1611,21 +1705,29 @@ class GlobalChannelSyncService(
             val elapsedMs = ((System.nanoTime() - startedNs) / 1_000_000L).coerceAtLeast(0L)
             val isMalformed = e is IllegalArgumentException
             val isTimeout = e is java.net.SocketTimeoutException || e is java.io.InterruptedIOException
-            val isDnsOrConnect = e is java.net.UnknownHostException || e is java.net.ConnectException
+            val isDns = e is java.net.UnknownHostException
+            val isConnect = e is java.net.ConnectException
             val cat = when {
                 isMalformed -> "invalid_url"
                 isTimeout -> "timeout"
-                isDnsOrConnect -> "temporarily_unavailable"
+                isDns || isConnect -> "temporarily_unavailable"
                 else -> "broken"
             }
+            val detailMsg = when {
+                isDns -> "DNS lookup failed: ${(e.localizedMessage ?: "unknown host")}"
+                isTimeout -> "Connection timeout: ${(e.localizedMessage ?: e.javaClass.simpleName)}"
+                isConnect -> "Server connection refused/unreachable: ${(e.localizedMessage ?: e.javaClass.simpleName)}"
+                else -> (e.localizedMessage ?: e.javaClass.simpleName)
+            }.take(140)
             StreamHealthCheckResult(
                 channelId = channel.id,
                 channelName = channel.name,
                 isHealthy = false,
-                errorMessage = (e.localizedMessage ?: e.javaClass.simpleName).take(120),
+                errorMessage = detailMsg,
                 statusCategory = cat,
                 responseTimeMs = elapsedMs,
-                isHttps = isHttps
+                isHttps = isHttps,
+                isPermanent = false
             )
         }
     }

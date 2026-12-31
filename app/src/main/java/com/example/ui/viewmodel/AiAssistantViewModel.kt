@@ -43,7 +43,7 @@ sealed interface AiUiState {
 
 class AiAssistantViewModel : ViewModel() {
 
-    private val systemInstructionText = "You are CineStream & IPTV AI Assistant, an expert entertainment guide for Live TV, Movies, Series, Cartoons, and Anime. Provide engaging, helpful, and concise answers."
+    private val systemInstructionText = "You are the IP TV Channel Assistant, an expert guide for Live TV and IPTV channels. Provide engaging, helpful, and concise answers."
 
     private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(

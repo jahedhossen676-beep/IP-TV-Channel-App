@@ -259,7 +259,18 @@ object BundledCatalogAssetLoader {
 
                     val logoUrl = parts.getOrNull(6)?.trim().orEmpty()
                     val officialWebsite = parts.getOrNull(7)?.trim().orEmpty()
-                    val streamFormat = parts.getOrNull(8)?.trim().orEmpty().ifBlank { "HLS" }
+                    val rawFormat = parts.getOrNull(8)?.trim().orEmpty()
+                    val streamFormat = rawFormat.ifBlank {
+                        val lowerUrl = streamUrl.lowercase().substringBefore('?').substringBefore('#')
+                        when {
+                            lowerUrl.contains(".mpd") -> "DASH"
+                            lowerUrl.endsWith(".mp4") || lowerUrl.endsWith(".m4v") -> "MP4"
+                            lowerUrl.endsWith(".flv") -> "FLV"
+                            lowerUrl.endsWith(".ts") || lowerUrl.contains("/stream/channelid/") || lowerUrl.contains("/stream/service/") -> "MPEG-TS"
+                            lowerUrl.contains(".m3u8") -> "HLS"
+                            else -> "OTHER"
+                        }
+                    }
                     val rawStatus = parts.getOrNull(9)?.trim().orEmpty()
                     val rawHealth = parts.getOrNull(10)?.trim().orEmpty()
 

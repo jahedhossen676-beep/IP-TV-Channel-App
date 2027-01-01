@@ -239,6 +239,20 @@ interface ChannelDao {
     @Query("DELETE FROM channels WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<String>): Int
 
+    @Transaction
+    suspend fun deleteByIdsChunked(ids: List<String>, chunkSize: Int = 500): Int {
+        if (ids.isEmpty()) return 0
+        val safeChunk = chunkSize.coerceIn(50, 900)
+        var deleted = 0
+        var i = 0
+        while (i < ids.size) {
+            val end = (i + safeChunk).coerceAtMost(ids.size)
+            deleted += deleteByIds(ids.subList(i, end))
+            i = end
+        }
+        return deleted
+    }
+
     @Query("DELETE FROM channels WHERE id = :id")
     suspend fun deleteById(id: String): Int
 

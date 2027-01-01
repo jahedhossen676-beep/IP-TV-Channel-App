@@ -1,5 +1,7 @@
 package com.example.ui.screens.profile
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -50,10 +52,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.local.LocalCatalogStats
@@ -372,7 +372,6 @@ fun BackupRestoreCard(
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
-    val clipboard = LocalClipboardManager.current
     var showImportDialog by remember { mutableStateOf(false) }
     var importInput by remember { mutableStateOf("") }
     var importError by remember { mutableStateOf<String?>(null) }
@@ -392,7 +391,7 @@ fun BackupRestoreCard(
             OutlinedButton(
                 onClick = {
                     val json = AppUserSettingsCodec.encode(settings)
-                    clipboard.setText(AnnotatedString(json))
+                    copyTextToClipboard(context, "IP TV Channel Settings", json)
                     onShowMessage("Settings JSON copied to clipboard.")
                 },
                 modifier = Modifier
@@ -414,7 +413,7 @@ fun BackupRestoreCard(
                         }
                         context.startActivity(Intent.createChooser(intent, "Export Settings JSON"))
                     }.onFailure {
-                        clipboard.setText(AnnotatedString(json))
+                        copyTextToClipboard(context, "IP TV Channel Settings", json)
                         onShowMessage("Copied settings JSON to clipboard.")
                     }
                 },
@@ -517,7 +516,7 @@ fun BackupRestoreCard(
             title = { Text("Reset All Settings Preferences?") },
             text = {
                 Text(
-                    "This restores Theme, Home Layout, Player, Notifications, and Accessibility settings to default.\n\nProtected & NEVER deleted:\n• Google Sign-In & Profile\n• 30,351 IPTV Channels & Room DB\n• Favorites, Watch History & Update History",
+                    "This restores Theme, Home Layout, Player, Notifications, and Accessibility settings to default.\n\nProtected & NEVER deleted:\n• Google Sign-In & Profile\n• Live IPTV Channels & Room DB\n• Favorites, Watch History & Update History",
                     style = MaterialTheme.typography.bodyMedium
                 )
             },
@@ -615,3 +614,8 @@ private fun detectLiveNetworkLabel(context: Context): String = runCatching {
     }
     "$transport ($tier)"
 }.getOrDefault("Connected")
+
+private fun copyTextToClipboard(context: Context, label: String, text: String) {
+    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
+    cm.setPrimaryClip(ClipData.newPlainText(label, text))
+}

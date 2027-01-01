@@ -6,7 +6,9 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
-import java.time.Instant
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import javax.net.ssl.HttpsURLConnection
 
 enum class UpdateSourceOrigin(val label: String) {
@@ -181,7 +183,25 @@ object GitHubReleaseUpdateChecker {
     private fun parseIsoTimestampMs(raw: String): Long {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) return 0L
-        return runCatching { Instant.parse(trimmed).toEpochMilli() }.getOrDefault(0L)
+        val patterns = arrayOf(
+            "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+            "yyyy-MM-dd'T'HH:mm:ss'Z'",
+            "yyyy-MM-dd'T'HH:mm:ssXXX",
+            "yyyy-MM-dd'T'HH:mm:ss.SSSXXX"
+        )
+        val utc = TimeZone.getTimeZone("UTC")
+        for (pattern in patterns) {
+            val parsed = runCatching {
+                SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = utc
+                    isLenient = false
+                }.parse(trimmed)?.time
+            }.getOrNull()
+            if (parsed != null && parsed > 0L) {
+                return parsed
+            }
+        }
+        return 0L
     }
 
     private val URL_IN_TEXT_REGEX = Regex("https?://\\S+", RegexOption.IGNORE_CASE)

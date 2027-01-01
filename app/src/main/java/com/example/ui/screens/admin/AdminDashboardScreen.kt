@@ -1251,16 +1251,16 @@ fun AdminDashboardScreen(
 
                                     Button(
                                         enabled = !isBusy,
-                                        onClick = { adminViewModel.syncGlobalAllCountries(maxPerCountry = 1000, maxTotalChannels = 30_000) },
+                                        onClick = { adminViewModel.syncGlobalAllCountries(maxPerCountry = 1000, maxTotalChannels = 15_000) },
                                         colors = ButtonDefaults.buttonColors(containerColor = SoftPurple),
                                         modifier = Modifier.fillMaxWidth()
                                     ) {
                                         Icon(Icons.Filled.CloudDownload, contentDescription = null, modifier = Modifier.size(18.dp))
                                         Spacer(modifier = Modifier.size(8.dp))
-                                        Text("Auto-Sync Worldwide Streams (Up to 30,000)")
+                                        Text("Auto-Sync Live Worldwide Streams")
                                     }
 
-                                    // Full Metadata Sync Dashboard Card (30,000+ iptv-org metadata, non-destructive)
+                                    // Live Catalog Sync Dashboard Card (iptv-org live feeds, non-destructive)
                                     Surface(
                                         shape = RoundedCornerShape(12.dp),
                                         color = MaterialTheme.colorScheme.surfaceContainerHigh,

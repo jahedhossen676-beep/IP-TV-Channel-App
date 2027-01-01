@@ -63,10 +63,10 @@ object YouTubeLiveResolver {
     private val SAFE_VID_REGEX = Regex("^[a-zA-Z0-9_-]{11}$")
     private val SAFE_CID_REGEX = Regex("^UC[a-zA-Z0-9_-]{20,26}$")
 
-    // Regex patterns for extracting live video IDs from YouTube channel /live page
-    private val WATCH_ENDPOINT_VID_REGEX = Regex(""""watchEndpoint"\s*:\s*\{"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
-    private val VIDEO_ID_JSON_REGEX = Regex(""""videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
+    // Regex patterns for extracting the actual live stream video ID from YouTube channel /live page
+    private val VIDEO_DETAILS_VID_REGEX = Regex(""""videoDetails"\s*:\s*\{\s*"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
     private val CANONICAL_WATCH_REGEX = Regex("""https://www\.youtube\.com/watch\?v=([a-zA-Z0-9_-]{11})""")
+    private val WATCH_ENDPOINT_VID_REGEX = Regex(""""watchEndpoint"\s*:\s*\{"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
 
     // Pre-seeded known working live video IDs for instant, zero-latency first frame render
     private val knownLiveVideoIds = ConcurrentHashMap<String, String>().apply {
@@ -117,15 +117,6 @@ object YouTubeLiveResolver {
                 oembedDeferred.await() to liveDeferred.await()
             }
             val (embedAllowed, title, isRestricted) = oembedResult
-            if (isRestricted) {
-                val res = YouTubeLiveResolution.EmbedRestricted(
-                    videoId = initialVideoId,
-                    watchUrl = "https://www.youtube.com/watch?v=$initialVideoId",
-                    title = title
-                )
-                resolutionCache[cid] = now to res
-                return@withContext res
-            }
             if (embedAllowed && liveCheck) {
                 val res = YouTubeLiveResolution.ActiveLive(
                     videoId = initialVideoId,
@@ -135,7 +126,7 @@ object YouTubeLiveResolver {
                 resolutionCache[cid] = now to res
                 return@withContext res
             }
-            // If the initial videoId ended or was unverified, proceed to live channel detection
+            // If initialVideoId is stale, unplayable, or embed-restricted, fall through to check the channel's current /live broadcast
         }
 
         if (cid.isBlank() || !SAFE_CID_REGEX.matches(cid)) {
@@ -168,9 +159,15 @@ object YouTubeLiveResolver {
                     return@withContext res
                 }
                 val html = resp.body?.string().orEmpty()
-                val vid = WATCH_ENDPOINT_VID_REGEX.find(html)?.groupValues?.get(1)
+                if (html.contains("\"status\":\"LOGIN_REQUIRED\"", ignoreCase = true) ||
+                    html.contains("Sign in to confirm", ignoreCase = true)
+                ) {
+                    // Do not falsely mark the channel offline when YouTube serves a bot check to background HTTP clients.
+                    return@withContext YouTubeLiveResolution.Error("YouTube verification page encountered; use live embed")
+                }
+                val vid = VIDEO_DETAILS_VID_REGEX.find(html)?.groupValues?.get(1)
                     ?: CANONICAL_WATCH_REGEX.find(html)?.groupValues?.get(1)
-                    ?: VIDEO_ID_JSON_REGEX.find(html)?.groupValues?.get(1)
+                    ?: WATCH_ENDPOINT_VID_REGEX.find(html)?.groupValues?.get(1)
 
                 val isLiveNow = html.contains("\"isLiveNow\":true", ignoreCase = true) ||
                     html.contains("\"isLive\":true", ignoreCase = true) ||
@@ -257,18 +254,21 @@ object YouTubeLiveResolver {
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) return false
                 val html = resp.body?.string().orEmpty()
-                val ended = html.contains("\"endTimestamp\"", ignoreCase = true) ||
-                    html.contains("\"status\":\"LIVE_STREAM_OFFLINE\"", ignoreCase = true)
-                if (ended) return false
+                val endedOrBad = html.contains("\"endTimestamp\"", ignoreCase = true) ||
+                    html.contains("\"status\":\"LIVE_STREAM_OFFLINE\"", ignoreCase = true) ||
+                    html.contains("\"status\":\"UNPLAYABLE\"", ignoreCase = true) ||
+                    html.contains("\"status\":\"ERROR\"", ignoreCase = true) ||
+                    html.contains("\"status\":\"LOGIN_REQUIRED\"", ignoreCase = true)
+                if (endedOrBad) return false
 
                 html.contains("\"isLiveNow\":true", ignoreCase = true) ||
                     html.contains("\"isLive\":true", ignoreCase = true) ||
                     html.contains("watching now", ignoreCase = true) ||
                     html.contains("VIEW_COUNT_VIDEO_TYPE_LIVE", ignoreCase = true) ||
-                    (html.contains("liveBroadcastDetails", ignoreCase = true) && !ended)
+                    (html.contains("liveBroadcastDetails", ignoreCase = true) && !endedOrBad)
             }
         } catch (_: Exception) {
-            true // Benefit of the doubt on network hiccup
+            false // Prefer live channel embed fallback if watch-page verification fails
         }
     }
 }

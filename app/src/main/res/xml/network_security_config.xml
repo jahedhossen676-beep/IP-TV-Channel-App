@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
     <!-- Restrict sensitive auth, Firebase, YouTube, metadata sync, and official portals strictly to HTTPS -->
     <domain-config cleartextTrafficPermitted="false">
         <domain includeSubdomains="true">googleapis.com</domain>
@@ -22,7 +22,7 @@
     </domain-config>
 
     <!-- Preserve cleartext HTTP compatibility for arbitrary public worldwide IPTV CDN streams alongside system-trusted HTTPS -->
-    <base-config cleartextTrafficPermitted="true">
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

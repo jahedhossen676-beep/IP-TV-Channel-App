@@ -127,18 +127,18 @@ class LogoPreservationAndM3uHeadersTest {
     }
 
     @Test
-    fun bundledCatalogAsset_preservesAll10402ChannelsAndIncludes28RestoredHttpsLogos() {
+    fun bundledCatalogAsset_preservesAllLiveChannelsAndHttpsLogos() {
         val asset = File("src/main/assets/${BundledCatalogAssetLoader.ASSET_FILE_NAME}").takeIf { it.exists() }
             ?: File("app/src/main/assets/${BundledCatalogAssetLoader.ASSET_FILE_NAME}")
         assertTrue("Bundled catalog asset missing", asset.exists())
 
         val parsed = asset.inputStream().use { BundledCatalogAssetLoader.parseGzipTsv(it) }
-        assertEquals("Total channel count must remain 10,402", 10_402, parsed.size)
-        assertEquals("All channel IDs must remain unique", 10_402, parsed.map { it.id }.toSet().size)
+        assertEquals("Total cleaned live channel count must match 12,537", 12_537, parsed.size)
+        assertEquals("All channel IDs must remain unique", 12_537, parsed.map { it.id }.toSet().size)
 
         val withLogo = parsed.filter { it.logoUrl.startsWith("https://") }
         val httpOnlyLogo = parsed.filter { it.logoUrl.startsWith("http://") }
-        assertEquals("Expected 10,298 verified HTTPS logos (10,270 original + 28 restored)", 10_298, withLogo.size)
+        assertEquals("Expected 11,302 verified HTTPS logos on cleaned live channels", 11_302, withLogo.size)
         assertEquals("No insecure HTTP logo URLs expected", 0, httpOnlyLogo.size)
 
         val byId = parsed.associateBy { it.id }

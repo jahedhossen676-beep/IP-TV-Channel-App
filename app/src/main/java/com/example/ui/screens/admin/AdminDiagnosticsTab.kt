@@ -214,15 +214,14 @@ fun AdminDiagnosticsTab(
             val roomTotal = localStats.totalChannels
             val catalogSize = if (hasRoomDb) roomTotal else maxOf(allLoaded.size.toLong(), serverMetrics.totalRecords)
             val playableCount = if (hasRoomDb) localStats.availablePlayableChannels else allLoaded.count { it.isLivePlayable }.toLong()
-            val hasFull30k = catalogSize >= 30_000L
+            val hasFullCatalog = catalogSize >= com.example.data.local.LocalChannelCatalogRepository.PLAYABLE_CATALOG_SEED_THRESHOLD
             list.add(
                 DiagnosticItem(
                     id = "live_catalog",
-                    title = "Live TV Catalog Loading (30K SQLite Capacity)",
+                    title = "Live TV Catalog Loading (Room SQLite)",
                     description = "Authoritative Room SQLite counts matched with Dashboard (separate from in-memory slice).",
                     status = when {
-                        hasFull30k -> DiagnosticStatus.PASS
-                        catalogSize >= 10_402L -> DiagnosticStatus.WARNING
+                        hasFullCatalog -> DiagnosticStatus.PASS
                         catalogSize > 0L -> DiagnosticStatus.WARNING
                         else -> DiagnosticStatus.FAILED
                     },

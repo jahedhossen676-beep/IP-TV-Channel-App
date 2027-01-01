@@ -1,6 +1,7 @@
 package com.example.data.repository
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.ContextWrapper
 import android.util.Log
@@ -31,17 +32,24 @@ import com.google.firebase.auth.PhoneAuthCredential
 import com.google.firebase.auth.PhoneAuthOptions
 import com.google.firebase.auth.PhoneAuthProvider
 import com.google.firebase.auth.auth
+import com.google.firebase.auth.userProfileChangeRequest
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+
+private val webOAuthInFlight = AtomicBoolean(false)
+
+fun isGoogleWebOAuthInFlight(): Boolean = webOAuthInFlight.get()
 
 tailrec fun Context?.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -239,7 +247,12 @@ fun onGoogleSignInClicked(
                 .addCredentialOption(signInOption)
                 .build()
             val cred = try {
-                credentialManager.getCredential(activity, primaryRequest).credential
+                withTimeoutOrNull(25_000L) {
+                    credentialManager.getCredential(activity, primaryRequest).credential
+                } ?: run {
+                    AuthDiagnostics.recordEvent("Google Credential sheet timed out")
+                    null
+                }
             } catch (primaryNoCred: NoCredentialException) {
                 // Tier 2: Discover all device Google accounts on OEM Android 11-13 ROMs
                 val detail = formatSanitizedCredentialError(primaryNoCred)
@@ -253,14 +266,23 @@ fun onGoogleSignInClicked(
                 val secondaryRequest = GetCredentialRequest.Builder()
                     .addCredentialOption(allAccountsOption)
                     .build()
-                credentialManager.getCredential(activity, secondaryRequest).credential
+                withTimeoutOrNull(25_000L) {
+                    credentialManager.getCredential(activity, secondaryRequest).credential
+                }
             }
 
             if (cred is CustomCredential && cred.type == TYPE_GOOGLE_ID_TOKEN_CREDENTIAL) {
                 val idToken = GoogleIdTokenCredential.createFrom(cred.data).idToken
-                Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
-                AuthDiagnostics.recordEvent("Credential Manager sign-in succeeded")
-                onAuthSuccess()
+                val authResult = withTimeoutOrNull(25_000L) {
+                    Firebase.auth.signInWithCredential(GoogleAuthProvider.getCredential(idToken, null)).await()
+                }
+                if (authResult?.user != null) {
+                    AuthDiagnostics.recordEvent("Credential Manager sign-in succeeded")
+                    onAuthSuccess()
+                } else {
+                    AuthDiagnostics.recordEvent("Firebase Google signIn timed out")
+                    onAuthError("Google Sign-In timed out while contacting Firebase. Please check your internet connection and retry.")
+                }
             } else if (fallbackToWebOAuth) {
                 AuthDiagnostics.recordEvent("Unexpected credential type; falling back to Web OAuth")
                 onGoogleWebSignInClicked(
@@ -416,14 +438,22 @@ fun onGoogleWebSignInClicked(
     val provider = providerBuilder.build()
 
     scope.launch {
+        webOAuthInFlight.set(true)
         try {
             val pending = Firebase.auth.pendingAuthResult
-            val result = if (pending != null) {
-                pending.await()
-            } else {
-                Firebase.auth.startActivityForSignInWithProvider(activity, provider).await()
+            val result = withTimeoutOrNull(90_000L) {
+                if (pending != null) {
+                    runCatching { pending.await() }.getOrNull()
+                        ?.takeIf { it.user != null }
+                        ?: Firebase.auth.startActivityForSignInWithProvider(activity, provider).await()
+                } else {
+                    Firebase.auth.startActivityForSignInWithProvider(activity, provider).await()
+                }
             }
-            if (result.user != null) {
+            if (result == null) {
+                AuthDiagnostics.recordEvent("Google Web OAuth timed out")
+                onAuthError("Google Sign-In timed out. Please try again.")
+            } else if (result.user != null) {
                 AuthDiagnostics.recordEvent("Google Web OAuth sign-in succeeded")
                 onAuthSuccess()
             } else {
@@ -432,6 +462,9 @@ fun onGoogleWebSignInClicked(
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: ActivityNotFoundException) {
+            AuthDiagnostics.recordEvent("No browser available for Web OAuth")
+            onAuthError("No web browser or Google Sign-In handler found on this device. Please install Chrome or enable Google Play Services.")
         } catch (e: FirebaseAuthWebException) {
             val msg = e.localizedMessage ?: e.message ?: "Google Sign-In failed"
             if (
@@ -469,6 +502,110 @@ fun onGoogleWebSignInClicked(
                     )
                 )
             }
+        } finally {
+            webOAuthInFlight.set(false)
+        }
+    }
+}
+
+fun signInWithEmailHelper(
+    context: Context,
+    email: String,
+    password: String,
+    scope: CoroutineScope,
+    onSuccess: () -> Unit,
+    onProviderNotice: (String) -> Unit,
+    onError: (String) -> Unit
+) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onProviderNotice(
+            "Email/Password sign-in requires Firebase setup and enabling Email/Password in Firebase Console."
+        )
+        return
+    }
+    val cleanEmail = email.trim()
+    scope.launch {
+        try {
+            val result = withTimeoutOrNull(25_000L) {
+                Firebase.auth.signInWithEmailAndPassword(cleanEmail, password).await()
+            }
+            if (result == null) {
+                AuthDiagnostics.recordEvent("Email sign-in timed out")
+                onError("Sign-in timed out. Please check your internet connection and try again.")
+            } else if (result.user != null) {
+                AuthDiagnostics.recordEvent("Email/Password sign-in succeeded")
+                onSuccess()
+            } else {
+                onError("Could not complete sign-in. Please try again.")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val code = (e as? FirebaseAuthException)?.errorCode
+            val mapped = AuthErrorMapper.mapErrorMessage(code, e.localizedMessage)
+            AuthDiagnostics.recordEvent("Email sign-in failed (${code ?: e.javaClass.simpleName})")
+            if (code == "ERROR_OPERATION_NOT_ALLOWED") {
+                onProviderNotice(mapped)
+            } else {
+                onError(mapped)
+            }
+        }
+    }
+}
+
+fun createAccountWithEmailHelper(
+    context: Context,
+    fullName: String,
+    email: String,
+    password: String,
+    scope: CoroutineScope,
+    onSuccess: () -> Unit,
+    onProviderNotice: (String) -> Unit,
+    onError: (String) -> Unit
+) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onProviderNotice(
+            "Email/Password registration requires Firebase setup and enabling Email/Password in Firebase Console."
+        )
+        return
+    }
+    val cleanEmail = email.trim()
+    val cleanName = fullName.trim()
+    scope.launch {
+        try {
+            val result = withTimeoutOrNull(25_000L) {
+                Firebase.auth.createUserWithEmailAndPassword(cleanEmail, password).await()
+            }
+            if (result == null) {
+                AuthDiagnostics.recordEvent("Email signup timed out")
+                onError("Account creation timed out. Please check your internet connection and try again.")
+                return@launch
+            }
+            val user = result.user
+            if (user != null) {
+                if (cleanName.isNotEmpty()) {
+                    runCatching {
+                        user.updateProfile(
+                            userProfileChangeRequest { displayName = cleanName }
+                        ).await()
+                    }
+                }
+                AuthDiagnostics.recordEvent("Email/Password account created")
+                onSuccess()
+            } else {
+                onError("Could not create account. Please try again.")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val code = (e as? FirebaseAuthException)?.errorCode
+            val mapped = AuthErrorMapper.mapErrorMessage(code, e.localizedMessage)
+            AuthDiagnostics.recordEvent("Email signup failed (${code ?: e.javaClass.simpleName})")
+            if (code == "ERROR_OPERATION_NOT_ALLOWED") {
+                onProviderNotice(mapped)
+            } else {
+                onError(mapped)
+            }
         }
     }
 }
@@ -482,7 +619,15 @@ fun sendPasswordResetEmailHelper(
     val cleanEmail = email.trim()
     scope.launch {
         try {
-            Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
+            val completed = withTimeoutOrNull(25_000L) {
+                Firebase.auth.sendPasswordResetEmail(cleanEmail).await()
+                true
+            } ?: false
+            if (!completed) {
+                AuthDiagnostics.recordEvent("Password reset timed out")
+                onError("Password reset request timed out. Please check your internet connection and try again.")
+                return@launch
+            }
             AuthDiagnostics.recordEvent("Password reset email requested")
             onSuccess("Password reset link sent to $cleanEmail. Please check your inbox and spam folder.")
         } catch (e: CancellationException) {
@@ -540,18 +685,45 @@ fun sendPhoneOtpHelper(
     onAutoVerified: () -> Unit,
     onError: (String) -> Unit
 ) {
+    if (FirebaseApp.getApps(context).isEmpty()) {
+        onError("Firebase is not initialized in this build. Please install a valid APK or use Google Sign-In.")
+        return
+    }
     val activity = context.findActivity()
     if (activity == null) {
         onError("Unable to open phone verification in this screen state. Please retry.")
         return
     }
+
+    val settled = AtomicBoolean(false)
+    val timeoutJob = scope.launch {
+        delay(35_000L)
+        if (settled.compareAndSet(false, true)) {
+            AuthDiagnostics.recordEvent("Phone OTP verification timed out (35s)")
+            onError(
+                "Phone verification timed out waiting for Play Integrity / reCAPTCHA or SMS server response. " +
+                    "Verify your internet connection, ensure Chrome & Google Play Services are enabled, " +
+                    "and check SHA-1/SHA-256 & Blaze/SMS Region settings in Firebase Console — or sign in with Google."
+            )
+        }
+    }
+
     val callbacks = object : PhoneAuthProvider.OnVerificationStateChangedCallbacks() {
         override fun onVerificationCompleted(credential: PhoneAuthCredential) {
+            if (!settled.compareAndSet(false, true)) return
+            timeoutJob.cancel()
             scope.launch {
                 try {
-                    Firebase.auth.signInWithCredential(credential).await()
-                    AuthDiagnostics.recordEvent("Phone OTP auto-verified")
-                    onAutoVerified()
+                    val result = withTimeoutOrNull(25_000L) {
+                        Firebase.auth.signInWithCredential(credential).await()
+                    }
+                    if (result?.user != null) {
+                        AuthDiagnostics.recordEvent("Phone OTP auto-verified")
+                        onAutoVerified()
+                    } else {
+                        AuthDiagnostics.recordEvent("Phone auto-verify timed out")
+                        onError("Phone auto-verification timed out. Please try again.")
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -563,17 +735,26 @@ fun sendPhoneOtpHelper(
         }
 
         override fun onVerificationFailed(e: com.google.firebase.FirebaseException) {
+            if (!settled.compareAndSet(false, true)) return
+            timeoutJob.cancel()
             val code = (e as? FirebaseAuthException)?.errorCode
             val raw = e.localizedMessage ?: e.message ?: "Phone verification failed."
             val friendly = when {
+                raw.contains("region", ignoreCase = true) && raw.contains("sms", ignoreCase = true) ->
+                    "Real SMS OTP is disabled for this country/region in Firebase Console (Authentication → Settings → SMS Region Policy / Blaze Plan). Use Google Sign-In or a Firebase Test Phone Number."
+                raw.contains("MissingActivityForRecaptcha", ignoreCase = true) ||
+                    e.javaClass.simpleName.contains("MissingActivityForRecaptcha") ->
+                    "reCAPTCHA verification requires an active browser/WebView (Chrome) on this device. Please try again or use Google Sign-In."
                 code == "ERROR_OPERATION_NOT_ALLOWED" || raw.contains("operation is not allowed", ignoreCase = true) ->
-                    "Phone OTP login is not enabled in Firebase Console yet. Please enable Authentication → Sign-in method → Phone."
-                code == "ERROR_APP_NOT_AUTHORIZED" || raw.contains("app is not authorized", ignoreCase = true) ->
-                    "App fingerprint not authorized in Firebase Console. Please add SHA-1 and SHA-256 keys."
+                    "Phone OTP login is disabled or restricted in Firebase Console. Enable Authentication → Sign-in method → Phone (plus Blaze/SMS Region Policy for real BD SMS), or use Google Sign-In."
+                code == "ERROR_APP_NOT_AUTHORIZED" ||
+                    code == "ERROR_MISSING_CLIENT_IDENTIFIER" ||
+                    raw.contains("app is not authorized", ignoreCase = true) ->
+                    "This APK signature is not authorized in Firebase Console. Add BOTH SHA-1 and SHA-256 of your APK keystore in Firebase Project Settings."
                 else -> AuthErrorMapper.mapErrorMessage(code, raw)
             }
-            AuthDiagnostics.recordEvent("Phone OTP send failed (${code ?: e.javaClass.simpleName})")
-            Log.w("Auth", "Phone OTP verification failed: ${e.javaClass.simpleName}")
+            AuthDiagnostics.recordEvent("Phone OTP failed (${code ?: e.javaClass.simpleName})")
+            Log.w("Auth", "Phone OTP verification failed (${code ?: e.javaClass.simpleName}): ${raw.take(140)}")
             onError(friendly)
         }
 
@@ -581,6 +762,8 @@ fun sendPhoneOtpHelper(
             verificationId: String,
             token: PhoneAuthProvider.ForceResendingToken
         ) {
+            if (!settled.compareAndSet(false, true)) return
+            timeoutJob.cancel()
             AuthDiagnostics.recordEvent("Phone OTP code sent")
             onCodeSent(
                 PhoneOtpSession(
@@ -603,9 +786,12 @@ fun sendPhoneOtpHelper(
     runCatching {
         PhoneAuthProvider.verifyPhoneNumber(builder.build())
     }.onFailure { err ->
-        val code = (err as? FirebaseAuthException)?.errorCode
-        AuthDiagnostics.recordEvent("Phone verifyPhoneNumber exception (${err.javaClass.simpleName})")
-        onError(AuthErrorMapper.mapErrorMessage(code, err.localizedMessage))
+        if (settled.compareAndSet(false, true)) {
+            timeoutJob.cancel()
+            val code = (err as? FirebaseAuthException)?.errorCode
+            AuthDiagnostics.recordEvent("Phone verifyPhoneNumber exception (${err.javaClass.simpleName})")
+            onError(AuthErrorMapper.mapErrorMessage(code, err.localizedMessage))
+        }
     }
 }
 
@@ -625,8 +811,13 @@ fun verifyPhoneOtpHelper(
     scope.launch {
         try {
             val credential = PhoneAuthProvider.getCredential(cleanId, cleanCode)
-            val result = Firebase.auth.signInWithCredential(credential).await()
-            if (result.user != null) {
+            val result = withTimeoutOrNull(25_000L) {
+                Firebase.auth.signInWithCredential(credential).await()
+            }
+            if (result == null) {
+                AuthDiagnostics.recordEvent("Phone OTP verify timed out")
+                onError("Verification timed out. Please check your internet connection and retry.")
+            } else if (result.user != null) {
                 AuthDiagnostics.recordEvent("Phone OTP sign-in succeeded")
                 onSuccess()
             } else {

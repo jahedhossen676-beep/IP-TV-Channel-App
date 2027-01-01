@@ -164,8 +164,11 @@ class Phase8AuditVerificationTest {
         )
 
         assertEquals(full.size, uniqueIds)
-        assertTrue(full.size >= 30_000)
-        assertTrue(playable > 10_000)
+        assertTrue("Expected >= 9,000 cleaned live channels, got ${full.size}", full.size >= 9_000)
+        assertEquals(full.size, playable)
+        assertEquals(0, metaOnly)
+        assertEquals(0, broken)
+        assertEquals(0, authReq)
         assertEquals(0, invalidUrl)
     }
 }

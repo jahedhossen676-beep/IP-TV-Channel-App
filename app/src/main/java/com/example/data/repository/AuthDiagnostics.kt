@@ -1,5 +1,6 @@
 package com.example.data.repository
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
@@ -96,6 +97,7 @@ object AuthDiagnostics {
      * `google-services.json` is present, and falls back to `firebase_default_web_client_id`
      * so CI/GitHub builds compile cleanly even when `google-services.json` is absent.
      */
+    @SuppressLint("DiscouragedApi")
     fun resolveWebClientId(context: Context): String? {
         val generatedResId = context.resources.getIdentifier(
             "default_web_client_id",

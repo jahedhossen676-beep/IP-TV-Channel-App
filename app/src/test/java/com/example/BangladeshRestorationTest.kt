@@ -45,11 +45,7 @@ class BangladeshRestorationTest {
         val btvWorld = OfficialBroadcasterIntegration.officialBroadcasters["iptv_BTVWorld_bd"]
         assertEquals("https://www.btvlive.gov.bd/", btvWorld?.portalUrl)
         assertTrue(btvWorld?.integrationNoteBn.orEmpty().contains("BTV World"))
-
-        // BTV News logo must be direct CloudFront JPEG, not /_next/image proxy
-        val btvNewsCatalog = BundledGlobalCatalog.bangladeshPendingDirectory.first { it.id == "iptv_BTVNews_bd" }
-        assertFalse(btvNewsCatalog.logoUrl.contains("/_next/image"))
-        assertTrue(btvNewsCatalog.logoUrl.startsWith("https://d38ll44lbmt52p.cloudfront.net/"))
+        assertTrue(BundledGlobalCatalog.bangladeshPendingDirectory.isEmpty())
     }
 
     @Test
@@ -160,12 +156,14 @@ class BangladeshRestorationTest {
 
     @Test
     fun `BD catalog has zero duplicates and mergeWithBaselineIfStale drops legacy BTVChittagong duplicate`() {
+        assertTrue(BundledGlobalCatalog.bangladeshPendingDirectory.isEmpty())
         val allBd = BundledGlobalCatalog.bangladeshLiveChannels + BundledGlobalCatalog.bangladeshPendingDirectory
-        assertEquals(80, allBd.size)
-        assertEquals(80, allBd.map { it.id }.distinct().size)
-        assertEquals(80, allBd.map { CatalogSeeder.normalizedIdentityKey(it) }.distinct().size)
+        assertEquals(28, allBd.size)
+        assertTrue(allBd.all { it.isLivePlayable })
+        assertEquals(28, allBd.map { it.id }.distinct().size)
+        assertEquals(28, allBd.map { CatalogSeeder.normalizedIdentityKey(it) }.distinct().size)
 
-        // Simulate stale Firestore snapshot containing 81 BD channels (with legacy iptv_BTVChittagong_bd)
+        // Simulate stale Firestore snapshot containing legacy iptv_BTVChittagong_bd dead entry
         val legacyDup = Channel(
             id = "iptv_BTVChittagong_bd",
             name = "BTV Chittagong",
@@ -177,7 +175,7 @@ class BangladeshRestorationTest {
         val remoteWithDup = CatalogSeeder.starterAllDirectoryChannels + legacyDup
         val merged = CatalogSeeder.mergeWithBaselineIfStale(remoteWithDup)
         val bdAfterMerge = merged.filter { it.countryCode.equals("BD", ignoreCase = true) }
-        assertEquals(80, bdAfterMerge.size)
+        assertEquals(28, bdAfterMerge.size)
         assertTrue(bdAfterMerge.none { it.id == "iptv_BTVChittagong_bd" })
     }
 }

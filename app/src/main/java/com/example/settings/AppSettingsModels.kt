@@ -558,7 +558,7 @@ object AppCacheCleaner {
 
     /**
      * Deletes ONLY temporary OS/image cache files in cacheDir / codeCacheDir / externalCacheDir.
-     * Never touches Room databases (30,351 channels), DataStore preferences, Auth sessions,
+     * Never touches Room databases (live channels), DataStore preferences, Auth sessions,
      * Favorites, Watch History, or staged APK updates in filesDir.
      */
     fun clearTemporaryCachesOnly(context: android.content.Context): Long {

@@ -32,49 +32,47 @@ class ThirtyThousandChannelScaleTest {
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
             val liveOnly = BundledCatalogAssetLoader.loadGlobalCatalog(context, maxTotal = Int.MAX_VALUE)
-            assertEquals("Existing live TSV must keep exact 10,402 records", 10_402, liveOnly.size)
+            assertTrue("Live TSV must retain >= 9,000 playable records, got ${liveOnly.size}", liveOnly.size >= 9_000)
 
             val full = BundledCatalogAssetLoader.loadFullCombinedCatalog(context)
-            assertTrue("Expected 30,000+ combined channels, got ${full.size}", full.size >= 30_000)
+            assertTrue("Expected >= 9,000 combined live channels, got ${full.size}", full.size >= 9_000)
 
             val ids = full.map { it.id }.toSet()
             assertEquals("All combined channel IDs must be unique", full.size, ids.size)
             assertFalse("Forbidden alias must remain excluded", "iptv_BTVChittagong_bd" in ids)
 
-            val allPending = full.filter { it.status == ChannelStatus.PENDING_STREAM.value }
             assertTrue(
-                "Pending-stream entries must never be falsely marked live-playable or verified",
-                allPending.all { !it.isLivePlayable && !it.streamVerified }
+                "All bundled channels after cleanup must be live-playable",
+                full.all { it.isLivePlayable }
             )
-            val metadataOnly = full.filter { it.source == "iptv_org_directory" && it.status == ChannelStatus.PENDING_STREAM.value }
-            assertTrue("Expansion directory entries should exist cleanly", metadataOnly.size >= 15_000)
-            assertTrue(
-                "Metadata-only directory entries must never be falsely marked Working or live-playable",
-                metadataOnly.all { !it.isLivePlayable && !it.streamVerified && it.healthStatus == "metadata_only" }
+            assertEquals(
+                "Zero metadata-only or pending channels allowed in cleaned catalog",
+                0,
+                full.count { it.status == ChannelStatus.PENDING_STREAM.value || it.healthStatus == "metadata_only" }
             )
 
             val countriesCovered = full.map { it.countryCode.uppercase() }.filter { it.isNotBlank() }.toSet()
-            assertTrue("Expected >= 200 countries across 30k catalog, got ${countriesCovered.size}", countriesCovered.size >= 200)
-            assertNotNull("Starter curated BD National must be preserved", full.firstOrNull { it.id == "iptv_BTVNational_bd" })
+            assertTrue("Expected >= 170 countries across live catalog, got ${countriesCovered.size}", countriesCovered.size >= 170)
+            assertNotNull("Starter curated Ananda TV BD must be preserved", full.firstOrNull { it.id == "iptv_AnandaTV_bd" })
         }
 
     @Test
-    fun `room sqlite repository seeds 30000 plus records computes aggregates paginates cleanly and preserves verified rows`(): Unit =
+    fun `room sqlite repository seeds live catalog computes aggregates paginates cleanly and preserves verified rows`(): Unit =
         runBlocking {
             val context = ApplicationProvider.getApplicationContext<Context>()
             val db = ChannelCatalogDatabase.createInMemory(context)
             try {
                 val repo = LocalChannelCatalogRepository(db.channelDao())
                 val report = repo.ensureBundledCatalogSeeded(context)
-                assertTrue("Expected >= 30,000 seeded channels, got ${repo.countAll()}", repo.countAll() >= 30_000L)
-                assertTrue("Import report should reflect new rows, got ${report.imported}", report.imported >= 30_000)
+                assertTrue("Expected >= 9,000 seeded channels, got ${repo.countAll()}", repo.countAll() >= 9_000L)
+                assertTrue("Import report should reflect new rows, got ${report.imported}", report.imported >= 9_000)
 
-                val stats = repo.statsFlow.first { it.totalChannels >= 30_000L }
-                assertTrue("Total channels must be >= 30,000", stats.totalChannels >= 30_000L)
-                assertTrue("Available playable count must exceed 10,000", stats.availablePlayableChannels >= 10_000L)
-                assertTrue("Metadata-only directory count must exceed 15,000", stats.metadataOnlyChannels >= 15_000L)
-                assertTrue("Countries with channels should exceed 200", stats.countriesWithChannelsCount >= 200)
-                assertTrue("BD total count should be tracked accurately", stats.bdTotalCount >= 20)
+                val stats = repo.statsFlow.first { it.totalChannels >= 9_000L }
+                assertTrue("Total channels must be >= 9,000", stats.totalChannels >= 9_000L)
+                assertEquals("Every channel in cleaned catalog must be playable", stats.totalChannels, stats.availablePlayableChannels)
+                assertEquals("Metadata-only directory count must be 0", 0L, stats.metadataOnlyChannels)
+                assertTrue("Countries with channels should exceed 170", stats.countriesWithChannelsCount >= 170)
+                assertTrue("BD total count should be >= 28", stats.bdTotalCount >= 28)
 
                 // Verify SQL LIMIT/OFFSET pagination across pages with zero duplicates
                 val page1 = repo.searchPaged(ChannelExplorerFilter(), offset = 0, pageSize = 60)
@@ -82,7 +80,7 @@ class ThirtyThousandChannelScaleTest {
                 assertEquals(60, page1.items.size)
                 assertEquals(60, page2.items.size)
                 assertTrue("Global page1 must indicate more pages", page1.hasMore)
-                assertTrue("Total matching must exceed 30,000", (page1.totalMatchingLocal ?: 0) >= 30_000)
+                assertTrue("Total matching must exceed 9,000", (page1.totalMatchingLocal ?: 0) >= 9_000)
                 val p1Ids = page1.items.map { it.id }.toSet()
                 assertTrue("Page 2 must not overlap Page 1", page2.items.none { it.id in p1Ids })
 
@@ -90,7 +88,7 @@ class ThirtyThousandChannelScaleTest {
                 val (bdCats, _) = repo.getCountryFilterChoices("BD")
                 assertTrue("BD distinct categories should be non-empty", bdCats.isNotEmpty())
                 val usPage = repo.searchPaged(ChannelExplorerFilter(countryCode = "US"), offset = 0, pageSize = 60)
-                assertTrue("US should have 1,000+ channels in 30k DB, got ${usPage.totalMatchingLocal}", (usPage.totalMatchingLocal ?: 0) >= 1000)
+                assertTrue("US should have 700+ live channels, got ${usPage.totalMatchingLocal}", (usPage.totalMatchingLocal ?: 0) >= 700)
 
                 // Preserve manual/verified existing channels on duplicate re-import
                 val protectedManual = Channel(
@@ -195,7 +193,7 @@ class ThirtyThousandChannelScaleTest {
                     }
                 }
                 assertEquals(1, remoteCallCount)
-                assertTrue("Global Explorer must report >= 30,000 total records, got ${afterRemoteExhausted.totalServerRecords}", afterRemoteExhausted.totalServerRecords >= 30_000L)
+                assertTrue("Global Explorer must report >= 9,000 total records, got ${afterRemoteExhausted.totalServerRecords}", afterRemoteExhausted.totalServerRecords >= 9_000L)
                 assertTrue("After Firestore ceiling, Room SQLite continuation must keep hasMore = true", afterRemoteExhausted.hasMore)
                 assertTrue("remoteExhausted should flag transition to Room SQLite", afterRemoteExhausted.remoteExhausted)
 
@@ -229,7 +227,7 @@ class ThirtyThousandChannelScaleTest {
                 )
                 assertEquals("Repeated sync must add 0 duplicates", 0, secondReport.imported)
                 assertEquals("Repeated sync must update 0 existing rows", 0, secondReport.updated)
-                assertTrue("Repeated sync must preserve all existing rows", secondReport.skippedExisting >= 30_000)
+                assertTrue("Repeated sync must preserve all existing rows", secondReport.skippedExisting >= 9_000)
 
                 val stats = repo.readCurrentStatsDirectly()
                 val adminCounts = repo.readAdminStatusCounts()
@@ -268,14 +266,15 @@ class ThirtyThousandChannelScaleTest {
 
                 // Test Admin searchPaged & Bengali country query matching across 30K+
                 val brokenPage = repo.searchAdminPaged(query = "", statusFilterKey = "broken", offset = 0, pageSize = 80)
-                assertEquals(adminCounts["broken"] ?: 0, brokenPage.totalMatchingLocal ?: 0)
+                assertEquals(0, adminCounts["broken"] ?: 0)
+                assertEquals(0, brokenPage.totalMatchingLocal ?: 0)
 
                 val japanBnPage = repo.searchAdminPaged(query = "জাপান", statusFilterKey = "All", offset = 0, pageSize = 80)
                 assertTrue("Bengali query 'জাপান' must return JP channels", (japanBnPage.totalMatchingLocal ?: 0) > 0)
                 assertTrue("Matched channels for 'জাপান' must include JP", japanBnPage.items.any { it.countryCode == "JP" })
 
                 val usBnExplorer = repo.searchPaged(ChannelExplorerFilter(nameQuery = "যুক্তরাষ্ট্র"), offset = 0, pageSize = 50)
-                assertTrue("Bengali query 'যুক্তরাষ্ট্র' in Explorer must match US channels", (usBnExplorer.totalMatchingLocal ?: 0) > 500)
+                assertTrue("Bengali query 'যুক্তরাষ্ট্র' in Explorer must match US channels", (usBnExplorer.totalMatchingLocal ?: 0) > 400)
 
                 // Verify all 232 countries have non-blank Bengali names & bilingual display
                 val allCountries = com.example.data.seed.WorldCountriesCatalog.allCountries
@@ -286,6 +285,52 @@ class ThirtyThousandChannelScaleTest {
                     allCountries.first { it.code == "JP" }.bilingualDisplayName().contains("জাপান")
                 )
                 assertTrue("Starter channels vs first seed check", firstReport.imported == stats.totalChannels.toInt())
+            } finally {
+                db.close()
+            }
+        }
+
+    @Test
+    fun `ensureBundledCatalogSeeded prunes legacy dead and metadata-only rows in chunks while preserving manual channels`(): Unit =
+        runBlocking {
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val db = ChannelCatalogDatabase.createInMemory(context)
+            try {
+                val repo = LocalChannelCatalogRepository(db.channelDao())
+                val staleRows = (1..1200).map { idx ->
+                    Channel(
+                        id = "legacy_dead_$idx",
+                        name = "Legacy Dead $idx",
+                        countryCode = "BD",
+                        streamUrl = if (idx % 2 == 0) "https://dead.example.com/$idx.m3u8" else "",
+                        status = if (idx % 2 == 0) ChannelStatus.BROKEN.value else ChannelStatus.PENDING_STREAM.value,
+                        healthStatus = if (idx % 2 == 0) "http_404" else "metadata_only",
+                        source = "iptv_org_directory"
+                    )
+                }
+                val manualChannel = Channel(
+                    id = "manual_user_custom_tv",
+                    name = "User Custom TV",
+                    countryCode = "BD",
+                    streamUrl = "https://custom.example.com/live.m3u8",
+                    status = ChannelStatus.ACTIVE.value,
+                    healthStatus = "healthy",
+                    streamVerified = true,
+                    source = "manual"
+                )
+                repo.upsertChannelsLosslessly(staleRows + manualChannel)
+                assertEquals(1201L, repo.countAll())
+
+                repo.ensureBundledCatalogSeeded(context)
+
+                val postStats = repo.readCurrentStatsDirectly()
+                assertEquals("All legacy metadata-only rows must be pruned", 0L, postStats.metadataOnlyChannels)
+                assertEquals("All legacy broken rows must be pruned", 0L, postStats.brokenUnavailableChannels)
+                assertEquals("Every row remaining in DB must be live-playable", postStats.totalChannels, postStats.availablePlayableChannels)
+                assertEquals("Legacy metadata row must be deleted", null, repo.findById("legacy_dead_1"))
+                assertEquals("Legacy dead 404 row must be deleted", null, repo.findById("legacy_dead_2"))
+                assertNotNull("Custom user channel must be preserved", repo.findById("manual_user_custom_tv"))
+                assertTrue("Cleaned live catalog must be populated", postStats.availablePlayableChannels >= 9_000L)
             } finally {
                 db.close()
             }

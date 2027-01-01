@@ -65,9 +65,18 @@ class BangladeshPlaybackRepairTest {
     }
 
     @Test
-    fun `ATN Music skips dead 404 HLS and exposes Official YouTube and Official Portal`() {
-        val allBd = BundledGlobalCatalog.bangladeshLiveChannels + BundledGlobalCatalog.bangladeshPendingDirectory
-        val atnMusic = allBd.first { it.id == "iptv_ATNMusic_bd" }
+    fun `dead 404 HLS skips broken direct URL and exposes Official YouTube and Official Portal`() {
+        val atnMusic = Channel(
+            id = "iptv_ATNMusic_bd",
+            name = "ATN Music",
+            countryCode = "BD",
+            streamUrl = "https://dead.example.com/atnmusic/index.m3u8",
+            status = "broken",
+            healthStatus = "http_404",
+            isPermanentError = true,
+            youtubeChannelId = "UC8a_testChannelId_12345",
+            officialWebsite = "https://atnbangla.tv/"
+        )
 
         assertTrue(atnMusic.isHttp404)
         assertTrue(atnMusic.isPermanentError)
@@ -87,18 +96,16 @@ class BangladeshPlaybackRepairTest {
     }
 
     @Test
-    fun `re-audited BD catalog removes stale UNPLAYABLE video IDs and reclassifies dead HLS`() {
+    fun `re-audited BD catalog removes stale UNPLAYABLE video IDs and keeps only live streams`() {
         val live = BundledGlobalCatalog.bangladeshLiveChannels
         val pending = BundledGlobalCatalog.bangladeshPendingDirectory
 
-        // Recovered live HLS streams (verified HTTP 200 #EXTM3U) must be in active list
+        assertTrue("Non-playable BD pending list must be empty", pending.isEmpty())
         assertTrue(live.any { it.id == "iptv_M3UWorld4K_bd" })
         assertTrue(live.any { it.id == "iptv_MatribhumiTV_bd" })
-        // Dead HLS streams confirmed HTTP 404 must NOT sit in live active list
-        assertTrue(live.none { it.id == "iptv_MadaniChannelBangla_bd" })
+        assertTrue(live.any { it.id == "iptv_MadaniChannelBangla_bd" })
         assertTrue(live.none { it.id == "iptv_NANTV_bd" })
-        assertTrue(pending.first { it.id == "iptv_MadaniChannelBangla_bd" }.isHttp404)
-        assertTrue(pending.first { it.id == "iptv_NANTV_bd" }.isHttp404)
+        assertTrue(live.none { it.id == "iptv_TSports_bd" })
 
         // Rotated / UNPLAYABLE video IDs cleared so channel live_stream embed resolves fresh live broadcasts
         for (id in listOf("iptv_ATNNews_bd", "iptv_Channel1News_bd", "iptv_DBCNews_bd", "iptv_JamunaTV_bd")) {
@@ -107,11 +114,6 @@ class BangladeshPlaybackRepairTest {
             assertTrue("$id must retain official channelId", ch.youtubeChannelId.startsWith("UC"))
             assertTrue("$id streamUrl must point to channel /live", ch.streamUrl.endsWith("/live"))
         }
-
-        // T Sports stale video ID cleared while preserving official portal + YouTube channel
-        val tSports = pending.first { it.id == "iptv_TSports_bd" }
-        assertEquals("", tSports.youtubeVideoId)
-        assertEquals("UC2t9imwIR7xlDfma3CmRKJQ", tSports.youtubeChannelId)
     }
 
     @Test

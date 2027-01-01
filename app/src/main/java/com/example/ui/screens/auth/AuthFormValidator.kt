@@ -3,7 +3,6 @@ package com.example.ui.screens.auth
 enum class AuthMode {
     WELCOME,
     EMAIL_SIGN_IN,
-    PHONE_SIGN_IN,
     CREATE_ACCOUNT
 }
 
@@ -184,12 +183,26 @@ object AuthFormValidator {
                 PhoneNormalizationResult(error = "Enter a valid phone number with country code.")
             }
         }
-        val stripped = trimmed.filter { it.isDigit() }
         if (trimmed.any { !it.isDigit() && it != ' ' && it != '-' && it != '(' && it != ')' }) {
             return PhoneNormalizationResult(error = "Phone number should contain only digits.")
         }
-        // Strip leading trunk '0' (e.g., BD 017xxxxxxxx -> 17xxxxxxxx -> +88017xxxxxxxx)
-        val subscriberDigits = stripped.trimStart('0')
+        val stripped = trimmed.filter { it.isDigit() }
+        // Strip leading trunk '0' or international '00' prefix
+        var subscriberDigits = stripped.trimStart('0')
+        // If user entered country code digits without '+', e.g. 8801712345678 under +880 or 12025550123 under +1,
+        // strip the duplicate country code while preserving valid 10-digit local numbers that happen to start with dialDigits.
+        val hasDuplicateDialCode = when {
+            dialDigits == "1" -> subscriberDigits.length == 11 && subscriberDigits.startsWith("1")
+            dialDigits.length >= 2 -> {
+                subscriberDigits.startsWith(dialDigits) &&
+                    (dialDigits.length + subscriberDigits.length) > 12 &&
+                    (subscriberDigits.length - dialDigits.length) in 7..12
+            }
+            else -> false
+        }
+        if (hasDuplicateDialCode) {
+            subscriberDigits = subscriberDigits.drop(dialDigits.length).trimStart('0')
+        }
         val fullDigits = dialDigits + subscriberDigits
         if (subscriberDigits.length < 6 || fullDigits.length !in 9..15) {
             return PhoneNormalizationResult(error = "Please enter a valid mobile number for $cleanDial.")
@@ -216,35 +229,56 @@ object AuthErrorMapper {
         return when {
             code == "ERROR_EMAIL_ALREADY_IN_USE" || msg.contains("already in use", ignoreCase = true) ->
                 "An account already exists with this email address. Please sign in instead."
-            code == "ERROR_INVALID_CREDENTIAL" || code == "ERROR_WRONG_PASSWORD" ->
+            code == "ERROR_INVALID_CREDENTIAL" ||
+                code == "ERROR_WRONG_PASSWORD" ||
+                code == "ERROR_INVALID_LOGIN_CREDENTIALS" ->
                 "Incorrect email or password. Please check your details and try again."
             code == "ERROR_USER_NOT_FOUND" ->
                 "No account found for this email address."
             code == "ERROR_USER_DISABLED" ->
                 "This account has been disabled. Please contact the administrator."
+            msg.contains("region", ignoreCase = true) &&
+                (msg.contains("sms", ignoreCase = true) || msg.contains("phone", ignoreCase = true)) ->
+                "SMS OTP is blocked for this country/region in Firebase Console (Authentication → Settings → SMS Region Policy / Blaze billing). Use Google Sign-In or add a Firebase Test Phone Number."
+            msg.contains("billing", ignoreCase = true) && msg.contains("sms", ignoreCase = true) ->
+                "Real SMS OTP requires an active Firebase Blaze billing plan. Use free Google Sign-In or a Firebase Test Phone Number."
             code == "ERROR_OPERATION_NOT_ALLOWED" ->
-                "Email/Password sign-in is not yet enabled in Firebase Console. Please use Continue with Google."
+                if (msg.contains("sms", ignoreCase = true) || msg.contains("phone", ignoreCase = true) || msg.contains("region", ignoreCase = true)) {
+                    "Phone OTP is not enabled or SMS region is restricted in Firebase Console. Enable Authentication → Sign-in method → Phone (or use Google Sign-In)."
+                } else {
+                    "This sign-in method is not enabled in Firebase Console yet. Please enable it in Authentication → Sign-in method or use Continue with Google."
+                }
+            code == "ERROR_CAPTCHA_CHECK_FAILED" ||
+                code == "ERROR_MISSING_RECAPTCHA_TOKEN" ||
+                code == "ERROR_INVALID_RECAPTCHA_TOKEN" ||
+                msg.contains("recaptcha", ignoreCase = true) ||
+                msg.contains("safety", ignoreCase = true) ||
+                msg.contains("play integrity", ignoreCase = true) ->
+                "Phone security verification (reCAPTCHA / Play Integrity) failed. Make sure Chrome & Google Play Services are enabled, and add both SHA-1 & SHA-256 in Firebase Console."
+            msg.contains("app check", ignoreCase = true) || code.contains("APP_CHECK") ->
+                "Firebase App Check rejected this request. Register this device debug token or disable Auth App Check enforcement in Firebase Console."
             code == "ERROR_NETWORK_REQUEST_FAILED" ||
                 msg.contains("network", ignoreCase = true) ||
                 msg.contains("unreachable", ignoreCase = true) ||
-                msg.contains("timeout", ignoreCase = true) ->
+                msg.contains("timeout", ignoreCase = true) ||
+                msg.contains("timed out", ignoreCase = true) ->
                 "Network error. Please check your internet connection and try again."
             code == "ERROR_WEB_CONTEXT_ALREADY_PRESENTED" ->
                 "A Google Sign-In screen is already open. Please finish or close it and try again."
             code == "ERROR_WEB_STORAGE_UNSUPPORTED" ->
                 "Browser storage is unavailable. Please use the main Continue with Google button."
             code == "ERROR_INVALID_VERIFICATION_CODE" || msg.contains("verification code", ignoreCase = true) ->
-                "Incorrect OTP code. Please check the SMS code and try again."
+                "Incorrect OTP code. Please check the SMS code (or Firebase Test Number code) and try again."
             code == "ERROR_SESSION_EXPIRED" || msg.contains("sms code has expired", ignoreCase = true) ->
                 "This OTP code has expired. Please tap Resend OTP to get a new code."
             code == "ERROR_INVALID_PHONE_NUMBER" ->
                 "Invalid phone number format. Include your country code (for example +8801XXXXXXXXX)."
             code == "ERROR_QUOTA_EXCEEDED" ->
-                "SMS OTP quota reached for today. Please try again later or sign in with Google."
+                "SMS OTP quota reached for today in Firebase. Please try again later or sign in free with Google."
             code == "ERROR_MISSING_CLIENT_IDENTIFIER" || code == "ERROR_APP_NOT_AUTHORIZED" ->
-                "Phone sign-in verification is not configured on Firebase Console yet (add SHA-1/SHA-256 & enable Phone Auth)."
+                "App signature (SHA-1 / SHA-256) is not authorized in Firebase Console for Phone Auth. Add both SHA-1 and SHA-256 in Firebase Project Settings."
             code == "ERROR_TOO_MANY_REQUESTS" ->
-                "Too many attempts. Please wait a moment and try again."
+                "Too many attempts from this device/number. Please wait a few minutes and try again, or sign in with Google."
             else -> msg.takeIf { it.isNotBlank() && it.length <= 220 }
                 ?: "Authentication failed. Please try again."
         }

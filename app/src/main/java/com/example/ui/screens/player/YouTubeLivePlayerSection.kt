@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.net.toUri
 import android.view.View
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -308,7 +309,7 @@ internal fun buildYouTubeEmbedHtml(
     val iframeOrDiv = if (cleanVid != null) {
         """<div id="ytplayer"></div>"""
     } else {
-        """<iframe id="ytplayer" src="https://www.youtube.com/embed/live_stream?channel=$cleanCid&autoplay=1&playsinline=1&controls=1&enablejsapi=1&rel=0&modestbranding=1&fs=1&origin=$encodedOrigin" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen" allowfullscreen frameborder="0"></iframe>"""
+        """<iframe id="ytplayer" src="https://www.youtube.com/embed/live_stream?channel=$cleanCid&autoplay=1&playsinline=1&controls=1&enablejsapi=1&rel=0&modestbranding=1&fs=1&origin=$encodedOrigin&widget_referrer=$encodedOrigin" referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; encrypted-media; picture-in-picture; fullscreen; web-share" allowfullscreen frameborder="0" onload="if (window.AndroidYt) window.AndroidYt.onPlayerReady();"></iframe>"""
     }
 
     val playerInitJs = if (cleanVid != null) {
@@ -457,13 +458,15 @@ fun YouTubeLivePlayerSection(
 
     val videoId = channel.youtubeVideoId.trim()
     val ytChannelId = channel.youtubeChannelId.trim()
-    val initialKnownVid = remember(channel.id, videoId) {
+    val initialKnownVid = remember(channel.id, videoId, ytChannelId) {
         videoId.takeIf { SAFE_YT_VIDEO_REGEX.matches(it) }
-            ?: com.example.playback.YouTubeLiveResolver.getKnownLiveVideoId(channel.id)
-            ?: ""
+            ?: if (ytChannelId.isBlank()) {
+                com.example.playback.YouTubeLiveResolver.getKnownLiveVideoId(channel.id).orEmpty()
+            } else {
+                ""
+            }
     }
     var activeVideoId by remember(channel.id, videoId) { mutableStateOf(initialKnownVid) }
-    val coroutineScope = androidx.compose.runtime.rememberCoroutineScope()
 
     val hasValidVideoId = remember(activeVideoId) { SAFE_YT_VIDEO_REGEX.matches(activeVideoId) }
     val hasValidChannelId = remember(ytChannelId) { SAFE_YT_CHANNEL_REGEX.matches(ytChannelId) }
@@ -480,10 +483,13 @@ fun YouTubeLivePlayerSection(
 
     var reloadNonce by remember(channel.id) { mutableIntStateOf(0) }
     var useChannelLiveFallback by remember(channel.id, hasValidVideoId, hasValidChannelId) {
-        mutableStateOf(false)
+        mutableStateOf(!hasValidVideoId && hasValidChannelId)
     }
     var isResolvingChannelLive by remember(channel.id, hasValidVideoId, hasValidChannelId, reloadNonce) {
-        mutableStateOf(!hasValidVideoId && hasValidChannelId && !isNetworkOffline)
+        mutableStateOf(false)
+    }
+    var playerReadyFired by remember(channel.id, activeVideoId, useChannelLiveFallback, reloadNonce) {
+        mutableStateOf(false)
     }
     var embedRestrictionRetryUsed by remember(channel.id) { mutableStateOf(false) }
     var isLoading by remember(channel.id, useChannelLiveFallback, reloadNonce, activeVideoId) { mutableStateOf(true) }
@@ -500,20 +506,20 @@ fun YouTubeLivePlayerSection(
     }
     var wasOffline by remember(channel.id) { mutableStateOf(isNetworkOffline) }
 
-    // Automatic YouTube Live Detection & Embed Permission Resolution
+    // Background refresh of active live Video ID without blocking WebView rendering.
+    // On background bot-checks or stale video errors, keep the official /embed/live_stream?channel=... WebView active.
     LaunchedEffect(channel.id, ytChannelId, reloadNonce) {
         if (ytChannelId.isNotBlank() && !isNetworkOffline) {
-            isResolvingChannelLive = activeVideoId.isBlank()
             val res = com.example.playback.YouTubeLiveResolver.resolveActiveLiveVideo(
                 ytChannelId = ytChannelId,
                 initialVideoId = activeVideoId,
                 forceRefresh = reloadNonce > 0
             )
-            isResolvingChannelLive = false
             when (res) {
                 is com.example.playback.YouTubeLiveResolution.ActiveLive -> {
-                    if (res.videoId.isNotBlank() && res.videoId != activeVideoId) {
+                    if (res.videoId.isNotBlank() && res.videoId != activeVideoId && !isPlayingState) {
                         activeVideoId = res.videoId
+                        useChannelLiveFallback = false
                         com.example.playback.YouTubeLiveResolver.updateKnownLiveVideoId(channel.id, res.videoId)
                         if (activeError != null) {
                             activeError = null
@@ -523,59 +529,48 @@ fun YouTubeLivePlayerSection(
                     }
                 }
                 is com.example.playback.YouTubeLiveResolution.EmbedRestricted -> {
-                    playbackMode = YouTubePlaybackMode.EMBED_NOT_ALLOWED
-                    activeError = YouTubeErrorInfo(
-                        code = 150,
-                        title = "Embed Not Allowed",
-                        messageBn = "ব্রডকাস্টার বাইরের অ্যাপে সরাসরি প্লেব্যাক বন্ধ রেখেছে। নিরবচ্ছিন্নভাবে দেখতে নিচের বাটন থেকে অফিসিয়াল YouTube খুলুন।",
-                        isEmbedRestricted = true,
-                        isRetryable = false,
-                        externalOnly = true,
-                        userTitleBn = "অফিসিয়াল YouTube-এ সম্প্রচারটি দেখুন",
-                        userMessageBn = "ব্রডকাস্টার এই চ্যানেলটির লাইভ স্ট্রিমিং সরাসরি অফিসিয়াল YouTube অ্যাপে দেখার অনুমোদন দিয়েছেন। নিচের বাটন চেপে উপভোগ করুন।"
-                    )
-                    isLoading = false
-                    isPlayingState = false
-                }
-                is com.example.playback.YouTubeLiveResolution.NoActiveLive -> {
-                    if (!isPlayingState && activeVideoId.isBlank()) {
-                        playbackMode = YouTubePlaybackMode.LIVE_ENDED
+                    if (!useChannelLiveFallback && hasValidChannelId && !isPlayingState) {
+                        useChannelLiveFallback = true
+                        activeVideoId = ""
+                    } else if (!isPlayingState) {
+                        playbackMode = YouTubePlaybackMode.EMBED_NOT_ALLOWED
                         activeError = YouTubeErrorInfo(
-                            code = 100,
-                            title = "Live Broadcast Ended",
-                            messageBn = "চ্যানেলটিতে বর্তমানে কোনো সক্রিয় লাইভ সম্প্রচার চলছে না।",
-                            isEmbedRestricted = false,
-                            isRetryable = true,
+                            code = 150,
+                            title = "Embed Not Allowed",
+                            messageBn = "ব্রডকাস্টার বাইরের অ্যাপে সরাসরি প্লেব্যাক বন্ধ রেখেছে। নিরবচ্ছিন্নভাবে দেখতে নিচের বাটন থেকে অফিসিয়াল YouTube খুলুন।",
+                            isEmbedRestricted = true,
+                            isRetryable = false,
                             externalOnly = true,
-                            userTitleBn = "লাইভ সম্প্রচার এখন বন্ধ রয়েছে",
-                            userMessageBn = "চ্যানেলটিতে বর্তমানে কোনো সক্রিয় লাইভ সম্প্রচার নেই। অফিসিয়াল YouTube পেজে দেখতে পারেন।"
+                            userTitleBn = "অফিসিয়াল YouTube-এ সম্প্রচারটি দেখুন",
+                            userMessageBn = "ব্রডকাস্টার এই চ্যানেলটির লাইভ স্ট্রিমিং সরাসরি অফিসিয়াল YouTube অ্যাপে দেখার অনুমোদন দিয়েছেন। নিচের বাটন চেপে উপভোগ করুন।"
                         )
                         isLoading = false
                         isPlayingState = false
                     }
                 }
+                is com.example.playback.YouTubeLiveResolution.NoActiveLive -> {
+                    // Always allow the official live_stream iframe to load inside the real Android WebView
+                    if (!isPlayingState && !useChannelLiveFallback && hasValidChannelId) {
+                        useChannelLiveFallback = true
+                    }
+                }
                 else -> {
-                    if (activeVideoId.isBlank() && hasValidChannelId) {
+                    if (!isPlayingState && activeVideoId.isBlank() && hasValidChannelId) {
                         useChannelLiveFallback = true
                     }
                 }
             }
-        } else {
-            isResolvingChannelLive = false
         }
+        isResolvingChannelLive = false
     }
 
-    val embedHtml = remember(activeVideoId, ytChannelId, appOrigin, useChannelLiveFallback, isResolvingChannelLive) {
-        if (isResolvingChannelLive && activeVideoId.isBlank()) {
-            null
-        } else {
-            buildYouTubeEmbedHtml(
-                videoId = activeVideoId,
-                channelId = ytChannelId,
-                appOrigin = appOrigin,
-                preferChannelLive = useChannelLiveFallback && activeVideoId.isBlank()
-            )
-        }
+    val embedHtml = remember(activeVideoId, ytChannelId, appOrigin, useChannelLiveFallback, hasValidChannelId) {
+        buildYouTubeEmbedHtml(
+            videoId = activeVideoId,
+            channelId = ytChannelId,
+            appOrigin = appOrigin,
+            preferChannelLive = useChannelLiveFallback && hasValidChannelId
+        )
     }
 
     LaunchedEffect(playbackMode) {
@@ -618,7 +613,8 @@ fun YouTubeLivePlayerSection(
     LaunchedEffect(channel.id, useChannelLiveFallback, reloadNonce, isNetworkOffline, embedHtml) {
         if (embedHtml != null && !isNetworkOffline) {
             delay(YOUTUBE_LOADING_TIMEOUT_MS)
-            if (!isPlayingState && activeError == null) {
+            // Only time out if the YouTube player never became ready and is not playing.
+            if (!isPlayingState && !playerReadyFired && activeError == null) {
                 // If a specific videoId stayed unstarted/hung, try the official channel live stream ONCE
                 if (!useChannelLiveFallback && hasValidVideoId && hasValidChannelId) {
                     Log.w(
@@ -756,6 +752,14 @@ fun YouTubeLivePlayerSection(
                             settings.setSupportZoom(false)
                             settings.cacheMode = WebSettings.LOAD_DEFAULT
                             settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                            settings.userAgentString = settings.userAgentString
+                                ?.replace("; wv", "")
+                                ?.replace("wv ", "")
+                            runCatching {
+                                val cm = CookieManager.getInstance()
+                                cm.setAcceptCookie(true)
+                                cm.setAcceptThirdPartyCookies(this, true)
+                            }
                             webChromeClient = object : WebChromeClient() {
                                 override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
                                     if (!isFullscreen) onToggleFullscreen()
@@ -774,6 +778,8 @@ fun YouTubeLivePlayerSection(
                                     val target = request?.url?.toString().orEmpty()
                                     if (target.startsWith("https://www.youtube.com/embed/") ||
                                         target.startsWith("https://www.youtube-nocookie.com/embed/") ||
+                                        target.startsWith("https://m.youtube.com/embed/") ||
+                                        target.startsWith("https://consent.youtube.com/") ||
                                         target == appOrigin ||
                                         target.startsWith("$appOrigin/")
                                     ) {
@@ -897,6 +903,7 @@ fun YouTubeLivePlayerSection(
                                 YouTubeBridgeCallbacks(
                                     onReady = {
                                         post {
+                                            playerReadyFired = true
                                             onTelemetryEvent(YouTubeTelemetryEvent(onReadyFired = true))
                                             if (activeError == null) {
                                                 isLoading = false
@@ -987,9 +994,9 @@ fun YouTubeLivePlayerSection(
                                                 onPlaybackError(rawErrInfo.userMessageBn)
                                                 return@post
                                             }
-                                            // If a specific live videoId rotated/ended (Error 100 or 2),
+                                            // If a specific live videoId rotated/ended (Error 100 or 2) or hit 152/153,
                                             // try the channel's official live_stream embed ONCE.
-                                            if (rawErrInfo.canFallbackToChannelLive &&
+                                            if ((rawErrInfo.canFallbackToChannelLive || code == 152 || code == 153) &&
                                                 !useChannelLiveFallback &&
                                                 hasValidChannelId
                                             ) {
@@ -1303,6 +1310,18 @@ fun YouTubeLivePlayerSection(
                 )
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (watchUrl.isNotBlank()) {
+                    IconButton(
+                        onClick = { openExternalYouTubeUrl(context, uriHandler, watchUrl) },
+                        modifier = Modifier.testTag("youtube_topbar_open_official_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                            contentDescription = "Open in YouTube",
+                            tint = CrispWhite
+                        )
+                    }
+                }
                 if (activeError == null && embedHtml != null && !isNetworkOffline) {
                     IconButton(
                         onClick = { triggerManualRetry() },

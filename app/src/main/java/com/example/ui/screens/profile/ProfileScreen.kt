@@ -224,8 +224,11 @@ fun ProfileScreen(
                                 }
                             }
                         }
+                        val subtitleContact = email.ifBlank {
+                            firebaseUser.phoneNumber?.takeIf { it.isNotBlank() } ?: "No Gmail linked"
+                        }
                         Text(
-                            text = email.ifBlank { "No Gmail linked" },
+                            text = subtitleContact,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             maxLines = 1,

@@ -1,5 +1,6 @@
 package com.example.update
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
@@ -76,7 +77,7 @@ data class AdminUpdateVerificationDetails(
 )
 
 class AppUpdateBackgroundCoordinator(
-    private val context: Context,
+    context: Context,
     private val preferences: AppPreferences = AppPreferences(context.applicationContext),
     private val currentVersionCodeProvider: () -> Int = { BuildConfig.VERSION_CODE },
     private val currentVersionNameProvider: () -> String = { BuildConfig.VERSION_NAME },
@@ -842,6 +843,7 @@ class AppUpdateBackgroundCoordinator(
     }
 
     companion object {
+        @SuppressLint("StaticFieldLeak")
         @Volatile
         private var sharedInstance: AppUpdateBackgroundCoordinator? = null
 

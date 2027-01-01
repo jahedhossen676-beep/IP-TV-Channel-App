@@ -136,13 +136,17 @@ class Phase2ReliabilityAuditTest {
     fun fullBundledCatalog_searchCountryCategoryAndPagination_haveZeroDuplicatesOrSkips() = runTest {
         val ctx = ApplicationProvider.getApplicationContext<android.content.Context>()
         val bundled = BundledCatalogAssetLoader.loadFullCombinedCatalog(ctx)
-        assertTrue("Full bundled catalog must be >= 30,000 rows, got ${bundled.size}", bundled.size >= 30_000)
+        assertTrue("Full cleaned live catalog must be >= 9,000 rows, got ${bundled.size}", bundled.size >= 9_000)
 
         repo.upsertChannelsLosslessly(bundled)
         val stats = repo.readCurrentStatsDirectly()
-        assertTrue(stats.totalChannels >= 30_000L)
-        assertTrue(stats.bdTotalCount > 0)
-        assertTrue(stats.inTotalCount > 0)
+        assertTrue(stats.totalChannels >= 9_000L)
+        assertEquals(0L, stats.metadataOnlyChannels)
+        assertEquals(0L, stats.brokenUnavailableChannels)
+        assertEquals(0L, stats.authRequiredChannels)
+        assertEquals(stats.totalChannels, stats.availablePlayableChannels)
+        assertTrue(stats.bdTotalCount >= 28)
+        assertTrue(stats.inTotalCount >= 200)
 
         // Verify Bengali & English search for Bangladesh
         val enSearch = repo.searchPaged(ChannelExplorerFilter(nameQuery = "Bangladesh"), offset = 0, pageSize = 50)

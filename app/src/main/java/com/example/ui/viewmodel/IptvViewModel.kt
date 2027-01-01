@@ -343,7 +343,14 @@ class IptvViewModel(
                     bundledCatalogState.value = quickSlice
                     explorerController.notifyBaselineUpdated()
                 }
-                val needsInitialSeed = (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD
+                val needsInitialSeed = initialStats == null ||
+                    initialStats.totalChannels < FULL_CATALOG_SEED_THRESHOLD ||
+                    initialStats.metadataOnlyChannels > 0L ||
+                    initialStats.brokenUnavailableChannels > 0L ||
+                    initialStats.authRequiredChannels > 0L ||
+                    initialStats.invalidUrlChannels > 0L ||
+                    (initialStats.totalChannels - initialStats.availablePlayableChannels) > 0L ||
+                    initialStats.totalChannels > 15_000L
                 if (fullCatalogLoader != null && (needsInitialSeed || quickSlice.size < 1_000)) {
                     val fullPreload = runCatching { fullCatalogLoader.invoke() }.getOrDefault(emptyList())
                     if (fullPreload.isNotEmpty()) {
@@ -393,7 +400,7 @@ class IptvViewModel(
                     runCatching {
                         preferences.saveAutoSyncTelemetry(
                             AutoSyncTelemetry(
-                                source = "Room SQLite 30K+ Local Catalog + Firestore",
+                                source = "Room SQLite Local Catalog + Firestore",
                                 lastSyncTimeMs = System.currentTimeMillis(),
                                 newlyAdded = stats.totalChannels.toInt(),
                                 updated = 0,
@@ -731,7 +738,7 @@ class IptvViewModel(
         const val TAG = "IptvViewModel"
         const val STOP_TIMEOUT_MILLIS = 5000L
         const val STARTUP_SLICE_LIMIT = 2500
-        const val FULL_CATALOG_SEED_THRESHOLD = 30_000L
+        const val FULL_CATALOG_SEED_THRESHOLD = 8_500L
         const val PROFILE_SYNC_TIMEOUT_MS = 8_000L
     }
 }

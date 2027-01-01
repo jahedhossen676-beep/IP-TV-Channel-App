@@ -64,10 +64,9 @@ class IptvCatalogAndSyncUnitTest {
         assertEquals("Language-based TV", CatalogSeeder.normalizeCategoryName("language"))
 
         assertTrue(CatalogSeeder.starterVerifiedChannels.isNotEmpty())
-        val starterNasa = CatalogSeeder.starterVerifiedChannels.first { it.id == "ch_nasa_us" }
         val starterCgtn = CatalogSeeder.starterVerifiedChannels.first { it.id == "ch_cgtn_cn" }
-        assertTrue(starterNasa.isHttp404 && starterNasa.healthError.contains("404"))
         assertTrue(starterCgtn.isLivePlayable && starterCgtn.streamUrl.contains("english-livebkali.cgtn.com"))
+        assertEquals(9, CatalogSeeder.starterVerifiedChannels.size)
         assertEquals(9, CatalogSeeder.starterVerifiedChannels.count { it.isLivePlayable })
     }
 
@@ -160,125 +159,73 @@ class IptvCatalogAndSyncUnitTest {
         val unverified = all.filter { it.isUnverified }
         val invalidUrls = all.filter { it.isInvalidUrl }
 
-        assertEquals("Expected 826 unique bundled directory records (3 exact duplicates removed)", 826, all.size)
-        assertEquals("Expected 726 working playable streams (713 base + 13 YouTube Live; M3U World 4K & Matribhumi TV recovered HTTP 200; Madani Channel Bangla & NAN TV moved to HTTP 404)", 726, playable.size)
+        assertEquals("Expected 699 unique live bundled directory records", 699, all.size)
+        assertEquals("All 699 bundled channels must be live-playable", 699, playable.size)
         val normKeys = all.map {
             it.countryCode.uppercase() + "__" +
                 it.name.lowercase().replace("+", " plus ").replace(Regex("[^a-z0-9]"), "")
         }
         assertEquals("Normalized (countryCode, name) must have zero duplicates", normKeys.size, normKeys.distinct().size)
-        assertEquals(
-            "Every bundled channel must belong to exactly one granular status bucket",
-            all.size,
-            playable.size + authRequired.size + http403.size + http404.size + tempUnavailable.size + unverified.size + invalidUrls.size
-        )
-        assertEquals("Expected 25 auth/403 channels (6 BD Auth + 1 BD 403 + 18 global 403)", 25, authRequired.size + http403.size)
-        assertEquals("Expected 40 http_404/broken channels (11 BD + 29 global)", 40, http404.size + tempUnavailable.size)
-        assertEquals("Expected 35 unverified BD directory records", 35, unverified.size)
+        assertEquals("Expected 0 auth/403 channels", 0, authRequired.size + http403.size)
+        assertEquals("Expected 0 http_404/broken channels", 0, http404.size + tempUnavailable.size)
+        assertEquals("Expected 0 unverified directory records", 0, unverified.size)
         assertEquals("Expected 0 invalid_url streams in bundled catalog", 0, invalidUrls.size)
 
-        // Verify repaired official URLs, honest broken/auth_required/404/403 flags, recoveries, and MPEG-TS tags
+        // Verify live channels retain exact URLs and metadata
         val aje = all.first { it.id == "ch_aje_qa" }
         val nhk = all.first { it.id == "ch_nhk_jp" }
-        val nasa = all.first { it.id == "ch_nasa_us" }
         val cgtn = all.first { it.id == "ch_cgtn_cn" }
         val anandaTv = all.first { it.id == "iptv_AnandaTV_bd" }
         val makkahLive = all.first { it.id == "iptv_MakkahLive_bd" }
         val medinaLive = all.first { it.id == "iptv_MedinaLive_bd" }
+        val madaniBangla = all.first { it.id == "iptv_MadaniChannelBangla_bd" }
         val m3uWorld4k = all.first { it.id == "iptv_M3UWorld4K_bd" }
-        val atnBangla = all.first { it.id == "iptv_ATNBangla_bd" }
-        val btvWorld = all.first { it.id == "iptv_BTVWorld_bd" }
-        val cinemaWorld = all.first { it.id == "iptv_CinemaWorld_my" }
-        val albaCarolina = all.first { it.id == "iptv_AlbaCarolinaTV_ro" }
         val apostropheTv = all.first { it.id == "iptv_ApostropheTV_ua" }
         val asianetCinema = all.first { it.id == "iptv_AsianetCinema_in" }
         val fourE = all.first { it.id == "iptv_4E_gr" }
         val babyTv = all.first { it.id == "iptv_BabyTV_uk" }
         val amcEurope = all.first { it.id == "iptv_AMCEurope_uk" }
-        val abcTeleshow = all.first { it.id == "iptv_ABCTeleshow_pe" }
         val alIttihad = all.first { it.id == "iptv_AlIttihadTV_lb" }
         val peaceBangla = all.first { it.id == "iptv_PeaceTVBangla_ae" }
         val deshiTv = all.first { it.id == "iptv_DeshiTV_ca" }
         val probashiTv = all.first { it.id == "iptv_ProbashiTVNews_ca" }
-        val btvNational = all.first { it.id == "iptv_BTVNational_bd" }
-        val sangsadTv = all.first { it.id == "iptv_SangsadTV_bd" }
-        val voktaTv = all.first { it.id == "iptv_VoktaTV_bd" }
         assertTrue(aje.streamUrl.startsWith("https://live-hls-v3-aje.getaj.net/"))
         assertTrue(nhk.streamUrl.startsWith("https://masterpl.hls.nhkworld.jp/"))
-        assertTrue(nasa.isHttp404 && nasa.streamUrl.startsWith("https://ntv2.akamaized.net/"))
         assertTrue(cgtn.isLivePlayable && cgtn.streamUrl.contains("english-livebkali.cgtn.com"))
         assertTrue("Ananda TV must retain working HLS URL", anandaTv.isLivePlayable && anandaTv.streamUrl.contains("anandatv.stream/live-orgin/anandatv.stream/playlist.m3u8"))
         assertTrue("Makkah Live BD verified HTTP 200", makkahLive.isLivePlayable && makkahLive.streamUrl.contains("saudi_quran-avc1"))
         assertTrue("Medina Live BD verified HTTP 200", medinaLive.isLivePlayable && medinaLive.streamUrl.contains("saudi_sunnah-avc1"))
+        assertTrue("Madani Channel Bangla must remain active HTTP 200", madaniBangla.isLivePlayable && madaniBangla.streamUrl.contains("streaming.madanichannel.tv"))
         assertTrue("M3U World 4K recovered live HTTP 200 #EXTM3U", m3uWorld4k.isLivePlayable && m3uWorld4k.streamUrl.contains("m3uworld4k.paid4k.workers.dev"))
-        assertTrue("ATN Bangla must report HTTP 404", atnBangla.isHttp404 && atnBangla.granularStatusLabel() == "HTTP 404")
-        assertTrue("BTV World requires official portal auth", btvWorld.isAuthRequired && btvWorld.granularStatusLabel() == "Authorization Required")
-        assertEquals("OTHER", cinemaWorld.streamFormat)
-        assertTrue(cinemaWorld.isTempUnavailable)
-        assertTrue(albaCarolina.isTempUnavailable)
         assertTrue("Apostrophe TV should be recovered active", apostropheTv.isLivePlayable)
         assertTrue(asianetCinema.isLivePlayable && asianetCinema.streamUrl.contains("p-tr1.planetcast.in"))
         assertTrue(fourE.isLivePlayable && fourE.streamUrl.contains(":1935/"))
         assertTrue("BabyTV should be active via verified HTTP stream", babyTv.isLivePlayable && babyTv.streamUrl.startsWith("http://181.78.12.119:16123/"))
         assertEquals("MPEG-TS", amcEurope.streamFormat)
-        assertTrue(abcTeleshow.isLivePlayable)
         assertTrue(alIttihad.isLivePlayable && alIttihad.streamUrl.startsWith("http://185.105.4.151:8080/"))
         assertTrue(peaceBangla.isLivePlayable && peaceBangla.countryCode == "AE")
         assertTrue(deshiTv.isLivePlayable && deshiTv.countryCode == "CA")
         assertTrue(probashiTv.isLivePlayable && probashiTv.countryCode == "CA")
-        assertTrue(btvNational.isAuthRequired && btvNational.streamUrl.isBlank())
-        assertTrue(sangsadTv.isAuthRequired && sangsadTv.streamUrl.isBlank())
-        assertTrue(voktaTv.isHttp403 && voktaTv.granularStatusLabel() == "HTTP 403" && voktaTv.streamUrl.contains("vokta.raytahost.com"))
 
         val bdAll = all.filter { it.countryCode == "BD" }
         val bdLive = playable.filter { it.countryCode == "BD" }
         val bdLiveDirect = bdLive.filter { !it.isYouTubeEmbed }
         val bdLiveYoutube = bdLive.filter { it.isYouTubeEmbed }
-        val bdAuth = authRequired.filter { it.countryCode == "BD" }
-        val bd403 = http403.filter { it.countryCode == "BD" }
-        val bd404 = http404.filter { it.countryCode == "BD" }
-        val bdBroken = tempUnavailable.filter { it.countryCode == "BD" }
-        val bdPending = unverified.filter { it.countryCode == "BD" }
-        assertEquals("Expected 80 unique BD directory channels", 80, bdAll.size)
-        assertEquals("Expected 27 live BD channels (14 direct + 13 YouTube Live)", 27, bdLive.size)
-        assertEquals("Expected 14 direct HLS BD channels", 14, bdLiveDirect.size)
+        assertEquals("Expected 28 unique live BD channels", 28, bdAll.size)
+        assertEquals("Expected 28 live BD channels (15 direct + 13 YouTube Live)", 28, bdLive.size)
+        assertEquals("Expected 15 direct HLS BD channels", 15, bdLiveDirect.size)
         assertEquals("Expected 13 YouTube Live BD channels", 13, bdLiveYoutube.size)
-        assertEquals("Expected 6 auth_required BD channels", 6, bdAuth.size)
-        assertEquals("Expected 1 HTTP 403 BD channel", 1, bd403.size)
-        assertEquals("Expected 10 HTTP 404 BD channels", 10, bd404.size)
-        assertTrue("At least 8 permanent 404 BD channels must flag isPermanentError", bd404.count { it.isPermanentError } >= 8)
-        assertEquals("Expected 1 Temporarily Unavailable BD channel", 1, bdBroken.size)
-        assertEquals("Expected 35 unverified BD channels", 35, bdPending.size)
         assertTrue("Expected zero duplicate BTVChittagong spelling entry", bdAll.none { it.id == "iptv_BTVChittagong_bd" })
-        assertTrue(
-            "Expected BD pending channels to carry no fake URLs",
-            bdPending.all { it.streamUrl.isBlank() }
-        )
-        assertTrue(
-            "Expected every BD pending channel to include an honest verification reason",
-            bdPending.all { it.healthError.isNotBlank() }
-        )
-        assertTrue(
-            "Expected most BD channels to include official websites",
-            bdAll.count { it.officialWebsite.startsWith("http") } >= 45
-        )
-        val bdPendingWithYt = bdPending.filter { it.hasOfficialYouTubeChannel }
-        val bdPendingNoYt = bdPending.filterNot { it.hasOfficialYouTubeChannel }
-        val bdNonWorkingWithYt = (all - bdLive.toSet()).filter { it.hasOfficialYouTubeChannel }
-        assertEquals("Expected 27 unverified BD records with official YouTube VOD/channel IDs", 27, bdPendingWithYt.size)
-        assertEquals("Expected 8 unverified BD records without official YouTube IDs", 8, bdPendingNoYt.size)
-        assertEquals("Expected 41 non-working BD records with official YouTube IDs (27 Unverified + 8 404 + 6 Auth)", 41, bdNonWorkingWithYt.size)
-        assertEquals("Expected 54 total BD records mapped to official YouTube IDs (13 Live + 41 VOD/Offline)", 54, bdAll.count { it.hasOfficialYouTubeChannel })
+        assertTrue("Expected zero non-playable BD channels", bdAll.all { it.isLivePlayable })
         val somoy = bdLiveYoutube.first { it.id == "iptv_SomoyNewsTV_bd" }
         assertEquals("Working (YouTube)", somoy.granularStatusLabel())
         assertTrue(somoy.youtubeVideoId.isNotBlank() && somoy.youtubeChannelId.startsWith("UC"))
 
         val expectedBdKeywords = listOf(
-            "btv", "somoy", "jamuna", "channel 24", "independent", "ekattor",
-            "atn bangla", "ntv", "rtv", "channel i", "maasranga", "deepto",
-            "bangla vision", "desh", "mohona", "gazi", "t sports", "boishakhi",
-            "my tv", "ananda", "ekushey", "news 24", "sangsad", "nagorik",
-            "asian tv", "atn news", "vokta", "global television", "bijoy"
+            "somoy", "jamuna", "channel 24", "independent", "ekattor",
+            "channel i", "desh", "gazi", "boishakhi", "my tv",
+            "ananda", "ekushey", "news 24", "atn news", "madani",
+            "rajdhani", "movie bangla", "dbc news", "ekhon", "star news"
         )
         val bdNamesLower = bdAll.map { it.name.lowercase() }
         expectedBdKeywords.forEach { kw ->
@@ -294,8 +241,8 @@ class IptvCatalogAndSyncUnitTest {
         assertTrue("Expected >= 12 Indian languages, got ${inLanguages.size}: $inLanguages", inLanguages.size >= 12)
 
         val uniqueCountries = playable.map { it.countryCode }.distinct()
-        assertTrue("Expected >= 700 working global channels, got ${playable.size}", playable.size >= 700)
-        assertTrue("Expected >= 55 live countries, got ${uniqueCountries.size}", uniqueCountries.size >= 55)
+        assertTrue("Expected >= 695 working global channels, got ${playable.size}", playable.size >= 695)
+        assertTrue("Expected >= 50 live countries, got ${uniqueCountries.size}", uniqueCountries.size >= 50)
 
         val keyCountries = listOf("BD", "IN", "PK", "NP", "LK", "US", "GB", "CA", "AU", "SA", "AE", "MY", "ID", "TR", "CN", "JP")
         keyCountries.forEach { code ->
@@ -319,34 +266,33 @@ class IptvCatalogAndSyncUnitTest {
             Channel(id = "bd_old_$i", name = "BD Old $i", countryCode = "BD", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/bd$i.m3u8")
         }
         val rescuedFromThirteen = CatalogSeeder.mergeWithBaselineIfStale(staleThirteenOnly)
-        assertTrue("Expected 13-channel remote snapshot rescued to >= 700 working channels", rescuedFromThirteen.count { it.isLivePlayable } >= 700)
+        assertTrue("Expected 13-channel remote snapshot rescued to >= 695 working channels", rescuedFromThirteen.count { it.isLivePlayable } >= 695)
         assertTrue("Existing 13 remote channels must be preserved", rescuedFromThirteen.any { it.id == "bd_old_1" })
 
         val preExpansionBdSnapshot =
             (1..14).map { i ->
-                Channel(id = "bd_live_$i", name = "BD Live $i", countryCode = "BD", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/bd$i.m3u8")
-            } + (1..34).map { i ->
-                Channel(id = "bd_old_$i", name = "BD Old $i", countryCode = "BD", status = ChannelStatus.PENDING_STREAM.value, streamUrl = "")
+                Channel(id = "bd_live_$i", name = "BD Live $i", countryCode = "BD", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/bd$i.m3u8", source = "iptv_org")
+            } + (1..10).map { i ->
+                Channel(id = "bd_old_$i", name = "BD Old $i", countryCode = "BD", status = ChannelStatus.PENDING_STREAM.value, streamUrl = "", source = "iptv_org")
             } + (1..25).map { i ->
-                Channel(id = "in_ok_$i", name = "IN $i", countryCode = "IN", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/in$i.m3u8")
+                Channel(id = "in_ok_$i", name = "IN $i", countryCode = "IN", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/in$i.m3u8", source = "iptv_org")
             } + (1..20).map { i ->
-                Channel(id = "us_ok_$i", name = "US $i", countryCode = "US", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/us$i.m3u8")
+                Channel(id = "us_ok_$i", name = "US $i", countryCode = "US", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/us$i.m3u8", source = "iptv_org")
             }
         val upgradedBd = CatalogSeeder.mergeWithBaselineIfStale(preExpansionBdSnapshot)
-        assertTrue("Expected pre-expansion 48-BD snapshot upgraded to >= 80 BD channels", upgradedBd.count { it.countryCode == "BD" } >= 80)
+        assertTrue("Expected stale snapshot upgraded to >= 28 live BD channels", upgradedBd.count { it.countryCode == "BD" && it.isLivePlayable } >= 28)
+        assertTrue("Non-playable remote rows must be dropped", upgradedBd.none { !it.isLivePlayable })
 
         val healthyRemote =
-            (1..15).map { i ->
+            (1..26).map { i ->
                 Channel(id = "bd_ok_$i", name = "BD $i", countryCode = "BD", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/bd$i.m3u8")
-            } + (1..65).map { i ->
-                Channel(id = "bd_dir_$i", name = "BD Dir $i", countryCode = "BD", status = ChannelStatus.PENDING_STREAM.value, streamUrl = "")
             } + (1..25).map { i ->
                 Channel(id = "in_ok_$i", name = "IN $i", countryCode = "IN", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/in$i.m3u8")
             } + (1..20).map { i ->
                 Channel(id = "us_ok_$i", name = "US $i", countryCode = "US", status = ChannelStatus.ACTIVE.value, streamUrl = "https://example.com/us$i.m3u8")
             }
         val untouched = CatalogSeeder.mergeWithBaselineIfStale(healthyRemote)
-        assertEquals("Complete remote catalog should be returned untouched", healthyRemote.size, untouched.size)
+        assertEquals("Complete live remote catalog should be returned untouched", healthyRemote.size, untouched.size)
 
         val staleRealIdsRemote = healthyRemote + listOf(
             Channel(id = "iptv_MakkahLive_bd", name = "Makkah Live", countryCode = "BD", status = ChannelStatus.PENDING_STREAM.value, healthStatus = "unknown", source = "iptv_org", streamUrl = ""),
@@ -354,7 +300,7 @@ class IptvCatalogAndSyncUnitTest {
         )
         val upgradedRealIds = CatalogSeeder.mergeWithBaselineIfStale(staleRealIdsRemote)
         assertTrue(upgradedRealIds.first { it.id == "iptv_MakkahLive_bd" }.isLivePlayable)
-        assertTrue(upgradedRealIds.first { it.id == "iptv_ATNBangla_bd" }.isHttp404)
+        assertTrue(upgradedRealIds.none { it.id == "iptv_ATNBangla_bd" })
     }
 
     @Test
@@ -520,7 +466,14 @@ class IptvCatalogAndSyncUnitTest {
             assertTrue("Missing official spec for $id", spec != null && spec.portalUrl.startsWith("https://"))
         }
 
-        val btvBase = CatalogSeeder.starterAllDirectoryChannels.first { it.id == "iptv_BTVNational_bd" }
+        val btvBase = Channel(
+            id = "iptv_BTVNational_bd",
+            name = "BTV National",
+            countryCode = "BD",
+            countryName = "Bangladesh",
+            status = ChannelStatus.AUTH_REQUIRED.value,
+            healthStatus = "auth_required"
+        )
         assertTrue(btvBase.isAuthRequired)
 
         val overrideCfg = AuthorizedStreamConfig(
@@ -894,21 +847,21 @@ class IptvCatalogAndSyncUnitTest {
             deviceChecklists = emptyMap(),
             lastHealthCheckMs = 1760000000000L
         )
-        assertEquals(80, bd.size)
-        assertEquals(80, snap.bdTotal)
-        assertEquals(27, snap.bdWorking)
-        assertEquals(14, snap.bdDirectHls)
+        assertEquals(28, bd.size)
+        assertEquals(28, snap.bdTotal)
+        assertEquals(28, snap.bdWorking)
+        assertEquals(15, snap.bdDirectHls)
         assertEquals(13, snap.bdYoutubeLive)
-        assertEquals(35, snap.bdUnverified)
-        assertEquals(10, snap.bdHttp404)
-        assertEquals(6, snap.bdAuthRequired)
-        assertEquals(1, snap.bdHttp403)
-        assertEquals(1, snap.bdTempUnavailable)
-        assertEquals(41, snap.bdYoutubeVodOffline)
+        assertEquals(0, snap.bdUnverified)
+        assertEquals(0, snap.bdHttp404)
+        assertEquals(0, snap.bdAuthRequired)
+        assertEquals(0, snap.bdHttp403)
+        assertEquals(0, snap.bdTempUnavailable)
+        assertEquals(0, snap.bdYoutubeVodOffline)
 
         val ytRecords = bd.filter { it.hasOfficialYouTubeChannel }
-        assertEquals(54, ytRecords.size)
-        assertEquals(49, ytRecords.map { it.youtubeChannelId }.distinct().size)
+        assertEquals(13, ytRecords.size)
+        assertEquals(13, ytRecords.map { it.youtubeChannelId }.distinct().size)
 
         // Device QA defaults strictly to Pending when not verified on a physical phone
         assertEquals(0, snap.qaPassed)
@@ -916,11 +869,11 @@ class IptvCatalogAndSyncUnitTest {
         assertTrue(snap.qaPending > 0)
 
         val textReport = AdminReportExporter.buildTextReport(allBdCombined, emptyMap(), 1760000000000L)
-        assertTrue(textReport.contains("Total BD Channels: 80"))
-        assertTrue(textReport.contains("Working: 27 (Direct HLS: 14, Official YouTube Live: 13)"))
+        assertTrue(textReport.contains("Total BD Channels: 28"))
+        assertTrue(textReport.contains("Working: 28 (Direct HLS: 15, Official YouTube Live: 13)"))
 
         val jsonReport = AdminReportExporter.buildJsonReport(allBdCombined, emptyMap(), 1760000000000L)
-        assertTrue(jsonReport.contains("\"total\": 80"))
+        assertTrue(jsonReport.contains("\"total\": 28"))
         assertTrue(jsonReport.contains("\"youtubeLive\": 13"))
     }
 

@@ -119,6 +119,26 @@ class ZoomLockPhoneAuthTest {
         assertTrue(fullIntl.isValid)
         assertEquals("+447911123456", fullIntl.e164)
 
+        val bdDuplicateDial = AuthFormValidator.normalizePhoneToE164("+880", "8801712345678")
+        assertTrue(bdDuplicateDial.isValid)
+        assertEquals("+8801712345678", bdDuplicateDial.e164)
+
+        val bdZeroZeroDial = AuthFormValidator.normalizePhoneToE164("+880", "008801712345678")
+        assertTrue(bdZeroZeroDial.isValid)
+        assertEquals("+8801712345678", bdZeroZeroDial.e164)
+
+        val indiaLocal91Start = AuthFormValidator.normalizePhoneToE164("+91", "9123456789")
+        assertTrue(indiaLocal91Start.isValid)
+        assertEquals("+919123456789", indiaLocal91Start.e164)
+
+        val indiaDuplicateDial = AuthFormValidator.normalizePhoneToE164("+91", "919876543210")
+        assertTrue(indiaDuplicateDial.isValid)
+        assertEquals("+919876543210", indiaDuplicateDial.e164)
+
+        val usDuplicateOne = AuthFormValidator.normalizePhoneToE164("+1", "12025550123")
+        assertTrue(usDuplicateOne.isValid)
+        assertEquals("+12025550123", usDuplicateOne.e164)
+
         val invalidShort = AuthFormValidator.normalizePhoneToE164("+880", "123")
         assertFalse(invalidShort.isValid)
 
@@ -141,6 +161,18 @@ class ZoomLockPhoneAuthTest {
         assertTrue(
             AuthErrorMapper.mapErrorMessage("ERROR_SESSION_EXPIRED", null)
                 .contains("expired", ignoreCase = true)
+        )
+        assertTrue(
+            AuthErrorMapper.mapErrorMessage("ERROR_INVALID_LOGIN_CREDENTIALS", null)
+                .contains("Incorrect email or password", ignoreCase = true)
+        )
+        assertTrue(
+            AuthErrorMapper.mapErrorMessage("ERROR_CAPTCHA_CHECK_FAILED", null)
+                .contains("reCAPTCHA", ignoreCase = true)
+        )
+        assertTrue(
+            AuthErrorMapper.mapErrorMessage(null, "SMS unable to be sent until this region enabled")
+                .contains("SMS Region Policy", ignoreCase = true)
         )
     }
 }

@@ -36,9 +36,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import com.example.data.repository.sendPasswordResetEmailHelper
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -49,6 +49,9 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.repository.createAccountWithEmailHelper
+import com.example.data.repository.sendPasswordResetEmailHelper
+import com.example.data.repository.signInWithEmailHelper
 import com.example.ui.components.IpTvBrandLogo
 import com.example.ui.theme.AmberWarning
 import com.example.ui.theme.CrispWhite
@@ -68,10 +71,13 @@ fun EmailSignInContent(
     onBack: () -> Unit,
     onContinueWithGoogle: () -> Unit,
     onContinueWithGoogleHint: (String) -> Unit,
+    onAuthSuccess: () -> Unit = {},
+    onSetLoading: (Boolean) -> Unit = {},
     onNavigateCreateAccount: () -> Unit
 ) {
     BackHandler { onBack() }
 
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -79,7 +85,9 @@ fun EmailSignInContent(
     var emailError by remember { mutableStateOf<String?>(null) }
     var passwordError by remember { mutableStateOf<String?>(null) }
     var providerInfoMessage by remember { mutableStateOf<String?>(null) }
+    var localErrorMessage by remember { mutableStateOf<String?>(null) }
     var resetBusy by remember { mutableStateOf(false) }
+    var emailAuthBusy by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -118,9 +126,10 @@ fun EmailSignInContent(
             )
         }
 
-        if (errorMessage != null) {
+        val effectiveError = localErrorMessage ?: errorMessage
+        if (effectiveError != null) {
             AuthStatusBanner(
-                message = errorMessage,
+                message = effectiveError,
                 isError = true,
                 modifier = Modifier.testTag("auth_error_banner")
             )
@@ -208,24 +217,47 @@ fun EmailSignInContent(
                 Button(
                     onClick = {
                         val trimmedEmail = email.trim()
-                        val validation = AuthFormValidator.validateSignIn(trimmedEmail, password)
-                        // Never retain or transmit password outside enabled password provider
-                        password = ""
+                        val rawPassword = password
+                        localErrorMessage = null
+                        providerInfoMessage = null
+                        val validation = AuthFormValidator.validateSignIn(trimmedEmail, rawPassword)
                         if (AuthFormValidator.isGmailAddress(trimmedEmail) && validation.emailError == null) {
-                            providerInfoMessage = null
+                            password = ""
                             onContinueWithGoogleHint(trimmedEmail)
                             return@Button
                         }
                         emailError = validation.emailError
                         passwordError = validation.passwordError
                         if (validation.isValid) {
-                            providerInfoMessage = contextSafeProviderNotice(
-                                isSignUp = false,
-                                email = trimmedEmail
+                            emailAuthBusy = true
+                            onSetLoading(true)
+                            signInWithEmailHelper(
+                                context = context,
+                                email = trimmedEmail,
+                                password = rawPassword,
+                                scope = scope,
+                                onSuccess = {
+                                    password = ""
+                                    emailAuthBusy = false
+                                    onSetLoading(false)
+                                    onAuthSuccess()
+                                },
+                                onProviderNotice = { notice ->
+                                    password = ""
+                                    emailAuthBusy = false
+                                    onSetLoading(false)
+                                    providerInfoMessage = notice
+                                },
+                                onError = { err ->
+                                    password = ""
+                                    emailAuthBusy = false
+                                    onSetLoading(false)
+                                    localErrorMessage = err
+                                }
                             )
                         }
                     },
-                    enabled = !isLoading && !resetBusy,
+                    enabled = !isLoading && !resetBusy && !emailAuthBusy,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ElectricBlue,
@@ -343,10 +375,14 @@ fun CreateAccountContent(
     onBack: () -> Unit,
     onContinueWithGoogle: () -> Unit,
     onContinueWithGoogleHint: (String) -> Unit,
+    onAuthSuccess: () -> Unit = {},
+    onSetLoading: (Boolean) -> Unit = {},
     onNavigateEmailSignIn: () -> Unit
 ) {
     BackHandler { onBack() }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     var fullName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -359,6 +395,8 @@ fun CreateAccountContent(
     var passwordError by remember { mutableStateOf<String?>(null) }
     var confirmPasswordError by remember { mutableStateOf<String?>(null) }
     var providerInfoMessage by remember { mutableStateOf<String?>(null) }
+    var localErrorMessage by remember { mutableStateOf<String?>(null) }
+    var signUpBusy by remember { mutableStateOf(false) }
 
     val strengthLabel = remember(password) { AuthFormValidator.passwordStrengthLabel(password) }
     val strengthColor = when (strengthLabel) {
@@ -404,9 +442,10 @@ fun CreateAccountContent(
             )
         }
 
-        if (errorMessage != null) {
+        val effectiveError = localErrorMessage ?: errorMessage
+        if (effectiveError != null) {
             AuthStatusBanner(
-                message = errorMessage,
+                message = effectiveError,
                 isError = true,
                 modifier = Modifier.testTag("create_account_error_banner")
             )
@@ -567,10 +606,13 @@ fun CreateAccountContent(
                 Button(
                     onClick = {
                         val trimmedEmail = email.trim()
+                        val rawPassword = password
+                        localErrorMessage = null
+                        providerInfoMessage = null
                         val validation = AuthFormValidator.validateSignUp(
                             fullName = fullName,
                             email = trimmedEmail,
-                            password = password,
+                            password = rawPassword,
                             confirmPassword = confirmPassword
                         )
                         fullNameError = validation.fullNameError
@@ -579,21 +621,45 @@ fun CreateAccountContent(
                         confirmPasswordError = validation.confirmPasswordError
 
                         if (validation.isValid) {
-                            // Clear sensitive password inputs immediately; never persist locally
-                            password = ""
-                            confirmPassword = ""
                             if (AuthFormValidator.isGmailAddress(trimmedEmail)) {
-                                providerInfoMessage = null
+                                password = ""
+                                confirmPassword = ""
                                 onContinueWithGoogleHint(trimmedEmail)
                             } else {
-                                providerInfoMessage = contextSafeProviderNotice(
-                                    isSignUp = true,
-                                    email = trimmedEmail
+                                signUpBusy = true
+                                onSetLoading(true)
+                                createAccountWithEmailHelper(
+                                    context = context,
+                                    fullName = fullName,
+                                    email = trimmedEmail,
+                                    password = rawPassword,
+                                    scope = scope,
+                                    onSuccess = {
+                                        password = ""
+                                        confirmPassword = ""
+                                        signUpBusy = false
+                                        onSetLoading(false)
+                                        onAuthSuccess()
+                                    },
+                                    onProviderNotice = { notice ->
+                                        password = ""
+                                        confirmPassword = ""
+                                        signUpBusy = false
+                                        onSetLoading(false)
+                                        providerInfoMessage = notice
+                                    },
+                                    onError = { err ->
+                                        password = ""
+                                        confirmPassword = ""
+                                        signUpBusy = false
+                                        onSetLoading(false)
+                                        localErrorMessage = err
+                                    }
                                 )
                             }
                         }
                     },
-                    enabled = !isLoading,
+                    enabled = !isLoading && !signUpBusy,
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = ElectricBlue,

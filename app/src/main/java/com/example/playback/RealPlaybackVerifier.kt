@@ -355,8 +355,8 @@ class RealPlaybackVerifier(
 
                 override fun onPlayerError(error: PlaybackException) {
                     if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
-                        player?.seekToDefaultPosition()
-                        player?.prepare()
+                        player.seekToDefaultPosition()
+                        player.prepare()
                         return
                     }
                     val isParseError = error.errorCode in setOf(
@@ -367,9 +367,9 @@ class RealPlaybackVerifier(
                     )
                     if (isParseError && !triedAutoSniff) {
                         triedAutoSniff = true
-                        player?.setMediaItem(MediaItem.Builder().setUri(channel.streamUrl).build())
-                        player?.prepare()
-                        player?.playWhenReady = true
+                        player.setMediaItem(MediaItem.Builder().setUri(channel.streamUrl).build())
+                        player.prepare()
+                        player.playWhenReady = true
                         return
                     }
                     httpStatusCode = findPlaybackHttpStatusCode(error)

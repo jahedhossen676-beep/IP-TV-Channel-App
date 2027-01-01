@@ -223,27 +223,6 @@ object CatalogSeeder {
             viewCount = 620
         ),
         Channel(
-            id = "ch_nasa_us",
-            name = "NASA TV Public",
-            logoUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/e/e5/NASA_logo.svg/320px-NASA_logo.svg.png",
-            countryCode = "US",
-            countryName = "United States",
-            countryFlag = "🇺🇸",
-            category = "Educational TV",
-            language = "English",
-            networkType = "Government",
-            streamUrl = "https://ntv2.akamaized.net/hls/live/2013923/NASA-NTV2-HLS/master.m3u8",
-            streamFormat = "HLS",
-            status = "broken",
-            healthStatus = "broken",
-            healthError = "HTTP 404 Not Found (legacy linear HLS feed retired; migrated to NASA+)",
-            source = "starter",
-            featured = false,
-            popular = false,
-            trending = false,
-            viewCount = 1120
-        ),
-        Channel(
             id = "ch_redbull_us",
             name = "Red Bull TV",
             logoUrl = "https://upload.wikimedia.org/wikipedia/commons/thumb/7/75/Red_Bull_TV_logo.svg/320px-Red_Bull_TV_logo.svg.png",
@@ -340,32 +319,27 @@ object CatalogSeeder {
     }
 
     val starterAllDirectoryChannels: List<Channel> by lazy {
-        val byId = LinkedHashMap<String, Channel>()
-        starterGlobalLiveChannels.forEach { byId[it.id] = it }
-        BundledGlobalCatalog.bangladeshPendingDirectory.forEach { ch -> byId.putIfAbsent(ch.id, enrichChannelIndexMetadata(ch)) }
-        byId.values.toList()
+        starterGlobalLiveChannels
     }
 
     /**
      * Ensures signed-in viewers never get stuck on a stale/empty Firestore snapshot
-     * (e.g. old alphabetical 180-channel sync with 0 BD and 2 IN channels).
-     * When the remote catalog already has live BD and IN coverage, remote wins untouched.
+     * (e.g. old alphabetical 180-channel sync with 0 BD and 2 IN channels), and drops
+     * dead/metadata-only non-manual directory entries so only playable channels remain.
      */
     fun mergeWithBaselineIfStale(remote: List<Channel>): List<Channel> {
         val baselineById = starterAllDirectoryChannels.associateBy { it.id }
-        val liveTotalCount = remote.count { it.isLivePlayable }
-        val totalBdCount = remote.count { it.countryCode.equals("BD", ignoreCase = true) }
-        val liveBdCount = remote.count { it.countryCode.equals("BD", ignoreCase = true) && it.isLivePlayable }
-        val liveInCount = remote.count { it.countryCode.equals("IN", ignoreCase = true) && it.isLivePlayable }
 
         val upgradedRemote = remote
             .filterNot { it.id == "iptv_BTVChittagong_bd" }
-            .map { existing ->
-                val baseline = baselineById[existing.id] ?: return@map existing
-                if (existing.source == "manual") return@map existing
+            .mapNotNull { existing ->
+                val baseline = baselineById[existing.id]
+                if (existing.source == "manual") return@mapNotNull existing
+                if (baseline == null) {
+                    return@mapNotNull if (existing.isLivePlayable) existing else null
+                }
                 val shouldPromoteFromStale =
-                    (!existing.isLivePlayable && baseline.isLivePlayable &&
-                        existing.healthStatus in listOf("unknown", "broken", "http_404")) ||
+                    (!existing.isLivePlayable && baseline.isLivePlayable) ||
                     (existing.status == "pending_stream" && existing.healthStatus == "unknown" &&
                         (baseline.status != "pending_stream" || baseline.healthError.isNotBlank()))
                 when {
@@ -386,7 +360,12 @@ object CatalogSeeder {
                 }
             }
 
-        if (liveTotalCount >= 50 && liveBdCount >= 10 && totalBdCount >= 75 && liveInCount >= 20) {
+        val liveTotalCount = upgradedRemote.count { it.isLivePlayable }
+        val totalBdCount = upgradedRemote.count { it.countryCode.equals("BD", ignoreCase = true) }
+        val liveBdCount = upgradedRemote.count { it.countryCode.equals("BD", ignoreCase = true) && it.isLivePlayable }
+        val liveInCount = upgradedRemote.count { it.countryCode.equals("IN", ignoreCase = true) && it.isLivePlayable }
+
+        if (liveTotalCount >= 50 && liveBdCount >= 20 && totalBdCount >= 25 && liveInCount >= 20) {
             return upgradedRemote.distinctBy { ch ->
                 normalizedIdentityKey(ch).ifBlank { ch.id }
             }

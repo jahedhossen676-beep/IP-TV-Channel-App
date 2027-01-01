@@ -252,7 +252,7 @@ fun SearchScreen(
         derivedStateOf {
             if (!useServerSearch) false
             else {
-                val st = remoteState ?: return@derivedStateOf false
+                val st = remoteState
                 if (!st.hasMore || st.isLoadingMore || st.isLoadingInitial || st.items.isEmpty()) false
                 else {
                     val layoutInfo = listState.layoutInfo

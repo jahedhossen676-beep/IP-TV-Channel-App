@@ -46,15 +46,18 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.credentials.CredentialManager
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -71,7 +74,9 @@ import com.example.R
 import com.example.data.model.Channel
 import com.example.data.model.UiState
 import com.example.data.model.toChannel
+import com.example.data.preferences.AppPreferences
 import com.example.data.repository.IptvRepository
+import com.example.data.repository.signOutUser
 import com.example.ui.components.EmptyStateView
 import com.example.ui.screens.admin.AdminDashboardScreen
 import com.example.ui.screens.categories.CategoriesScreen
@@ -140,6 +145,10 @@ fun IptvAppShell(
     onCheckForUpdates: (() -> Unit)? = null
 ) {
     val navController = rememberNavController()
+    val shellContext = LocalContext.current
+    val shellScope = rememberCoroutineScope()
+    val shellCredentialManager = remember(shellContext) { CredentialManager.create(shellContext) }
+    val shellPreferences = remember(shellContext) { AppPreferences(shellContext.applicationContext) }
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route
 
@@ -655,12 +664,19 @@ fun IptvAppShell(
                                 displayName = userProfile?.displayName?.takeIf { it.isNotBlank() }
                                     ?: firebaseUser.displayName?.takeIf { it.isNotBlank() }
                                     ?: "Signed-In Member",
-                                email = firebaseUser.email.orEmpty(),
+                                email = firebaseUser.email?.takeIf { it.isNotBlank() }
+                                    ?: firebaseUser.phoneNumber.orEmpty(),
                                 roleLabel = if (isAdmin) "Administrator" else "Verified Member"
                             ),
                             onLogoutOrSignIn = {
-                                viewModel.clearAdminCacheOnSignOut()
-                                runCatching { Firebase.auth.signOut() }
+                                signOutUser(
+                                    credentialManager = shellCredentialManager,
+                                    scope = shellScope,
+                                    onBeforeSignOut = {
+                                        viewModel.clearAdminCacheNow()
+                                        runCatching { shellPreferences.clearAuthSession() }
+                                    }
+                                )
                             },
                             localCatalogStats = localCatalogStats
                         )

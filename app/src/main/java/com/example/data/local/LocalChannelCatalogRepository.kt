@@ -123,31 +123,61 @@ class LocalChannelCatalogRepository(
     )
 
     /**
-     * Ensures starter (826) + live TSV (10,402) + directory expansion TSV (~19,942) are safely
-     * loaded into Room SQLite in 500-row batches without ever overwriting existing manual,
-     * verified, or customized channel records.
+     * Ensures the cleaned live-playable bundled catalog is safely synchronized into Room SQLite
+     * in 500-row batches, automatically pruning legacy dead, broken, auth-blocked, or metadata-only
+     * rows on upgrade (after saving a compressed backup) without touching manual/custom channels.
      */
     suspend fun ensureBundledCatalogSeeded(context: Context): BulkImportReport = seedMutex.withLock {
         withContext(Dispatchers.IO) {
-            val existingCount = dao.countAll()
-            if (existingCount >= 30_000L) {
+            val full = BundledCatalogAssetLoader.loadFullCombinedCatalog(context)
+            val validIds = full.mapTo(HashSet(full.size)) { it.id }
+            val existing = dao.getAllExistingKeyProjections()
+
+            val idsToPrune = ArrayList<String>()
+            var existingPlayableManaged = 0
+            val existingIds = HashSet<String>(existing.size + 16)
+            for (proj in existing) {
+                existingIds.add(proj.id)
+                val isUserCustom = proj.source in USER_CUSTOM_SOURCES
+                if (isUserCustom) continue
+                val isDeadOrNonPlayable = !proj.isLivePlayableCol
+                val isRemovedBundledEntry = proj.source in MANAGED_CATALOG_SOURCES &&
+                    proj.id !in validIds &&
+                    !proj.streamVerified
+                if (isDeadOrNonPlayable || isRemovedBundledEntry) {
+                    idsToPrune.add(proj.id)
+                } else {
+                    existingPlayableManaged++
+                }
+            }
+
+            val missingPlayable = full.any { it.id !in existingIds || it.id in idsToPrune }
+            if (idsToPrune.isEmpty() && existing.size >= full.size && !missingPlayable) {
                 val stats = readCurrentStatsDirectly()
                 DeveloperDiagnosticsState.updateCatalogCounts(
                     uniqueCount = stats.totalChannels.toInt(),
                     playableCount = stats.availablePlayableChannels.toInt()
                 )
                 return@withContext BulkImportReport(
-                    totalParsed = existingCount.toInt(),
-                    skippedExisting = existingCount.toInt(),
-                    summaryMessage = "Room SQLite already holds $existingCount channels."
+                    totalParsed = existing.size,
+                    skippedExisting = existing.size,
+                    summaryMessage = "Room SQLite already holds ${existing.size} live playable channels."
                 )
             }
 
-            if (existingCount > 0L) {
-                createBackupSnapshot("Before 30,000+ bundled catalog seed")
+            if (existing.isNotEmpty()) {
+                val reason = if (idsToPrune.isNotEmpty()) {
+                    "Before dead/non-playable cleanup (${idsToPrune.size} removed)"
+                } else {
+                    "Before live bundled catalog seed"
+                }
+                createBackupSnapshot(reason)
             }
 
-            val full = BundledCatalogAssetLoader.loadFullCombinedCatalog(context)
+            if (idsToPrune.isNotEmpty()) {
+                dao.deleteByIdsChunked(idsToPrune, chunkSize = 500)
+            }
+
             val report = upsertChannelsLosslessly(
                 incoming = full,
                 skipDuplicates = true,
@@ -160,8 +190,13 @@ class LocalChannelCatalogRepository(
                 uniqueCount = updatedCount.toInt(),
                 playableCount = stats.availablePlayableChannels.toInt()
             )
-            Log.i(TAG, "Seeded Room catalog atomically -> total=$updatedCount, added=${report.imported}")
-            report
+            Log.i(
+                TAG,
+                "Synced clean Room catalog -> total=$updatedCount, pruned=${idsToPrune.size}, added=${report.imported}, kept=$existingPlayableManaged"
+            )
+            report.copy(
+                summaryMessage = "Room DB: ${report.imported} added, ${idsToPrune.size} non-playable removed, ${report.skippedExisting} kept."
+            )
         }
     }
 
@@ -239,7 +274,7 @@ class LocalChannelCatalogRepository(
 
         val statusLabel = when {
             stats.totalChannels == 0L -> "Empty (Not Seeded)"
-            stats.totalChannels >= 30_000L -> "Healthy (30K+ Capacity)"
+            stats.totalChannels >= PLAYABLE_CATALOG_SEED_THRESHOLD -> "Healthy (Clean Live Catalog)"
             else -> "Healthy (${stats.totalChannels} Rows)"
         }
 
@@ -575,7 +610,7 @@ class LocalChannelCatalogRepository(
 
     suspend fun deleteByIds(ids: List<String>): Int = writeMutex.withLock {
         withContext(Dispatchers.IO) {
-            if (ids.isEmpty()) 0 else dao.deleteByIds(ids)
+            if (ids.isEmpty()) 0 else dao.deleteByIdsChunked(ids, chunkSize = 500)
         }
     }
 
@@ -866,6 +901,19 @@ class LocalChannelCatalogRepository(
 
     companion object {
         private const val TAG = "LocalChannelCatalogRepo"
+        const val PLAYABLE_CATALOG_SEED_THRESHOLD = 8_500L
+        private val USER_CUSTOM_SOURCES = setOf("manual", "m3u", "xtream", "custom")
+        private val MANAGED_CATALOG_SOURCES = setOf(
+            "starter",
+            "iptv_org",
+            "official_youtube",
+            "iptv_org_bundled",
+            "iptv_org_directory",
+            "iptv_org_live",
+            "iptv_org_public",
+            "legacy",
+            "firestore_sync"
+        )
         private val statsByDao = java.util.WeakHashMap<ChannelDao, LocalCatalogStats>()
 
         private fun cachedStatsFor(dao: ChannelDao): LocalCatalogStats? =

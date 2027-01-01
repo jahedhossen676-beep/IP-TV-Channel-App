@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Rect
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
@@ -185,9 +186,15 @@ class MainActivity : FragmentActivity() {
             .setActions(listOf(playPauseAction, muteAction))
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val sourceRect = Rect()
+            val hasBounds = window?.decorView?.getGlobalVisibleRect(sourceRect) == true &&
+                !sourceRect.isEmpty
             builder
                 .setAutoEnterEnabled(PlaybackRuntimeState.shouldAutoEnterPip())
                 .setSeamlessResizeEnabled(true)
+            if (hasBounds) {
+                builder.setSourceRectHint(sourceRect)
+            }
         }
         return builder.build()
     }
@@ -718,6 +725,7 @@ private fun IpTvRootApp(
 
     var sessionExpiredNotice by remember { mutableStateOf<String?>(null) }
     var sessionCheckNonce by remember { mutableIntStateOf(0) }
+    var lastFreshSignInAtMs by remember { mutableLongStateOf(0L) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -734,7 +742,10 @@ private fun IpTvRootApp(
         preferences.setGuestMode(false)
         val (savedUid, savedSignedInAtMs) = preferences.authSessionFlow.first()
         val now = System.currentTimeMillis()
-        if (savedUid != user.uid || savedSignedInAtMs <= 0L) {
+        val firebaseSignInMs = user.metadata?.lastSignInTimestamp ?: 0L
+        val isFreshSignIn = lastFreshSignInAtMs > savedSignedInAtMs ||
+            firebaseSignInMs > savedSignedInAtMs + 5_000L
+        if (savedUid != user.uid || savedSignedInAtMs <= 0L || isFreshSignIn) {
             preferences.recordAuthSessionSignIn(user.uid, now)
             sessionExpiredNotice = null
         } else if (com.example.data.repository.SessionAndQuotaPolicy.isSessionExpired(savedSignedInAtMs, now)) {
@@ -845,7 +856,14 @@ private fun IpTvRootApp(
             AuthScreen(
                 onAuthSuccess = {
                     sessionExpiredNotice = null
-                    coroutineScope.launch { preferences.setGuestMode(false) }
+                    val now = System.currentTimeMillis()
+                    lastFreshSignInAtMs = now
+                    coroutineScope.launch {
+                        preferences.setGuestMode(false)
+                        auth.currentUser?.uid?.let { uid ->
+                            preferences.recordAuthSessionSignIn(uid, now)
+                        }
+                    }
                 },
                 onContinueAsGuest = { coroutineScope.launch { preferences.setGuestMode(true) } },
                 externalInfoMessage = sessionExpiredNotice

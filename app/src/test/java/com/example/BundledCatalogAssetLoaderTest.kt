@@ -22,7 +22,7 @@ class BundledCatalogAssetLoaderTest {
     fun `bundled global asset decompresses cleanly with real worldwide live channels`() {
         val asset = openAssetFile()
         val loaded = asset.inputStream().use { BundledCatalogAssetLoader.parseGzipTsv(it) }
-        assertTrue("Expected > 10,000 real live channels, got ${loaded.size}", loaded.size >= 10_000)
+        assertTrue("Expected >= 9,000 cleaned live channels, got ${loaded.size}", loaded.size >= 9_000)
 
         val uniqueIds = loaded.map { it.id }.toSet()
         assertEquals("Channel IDs must be unique", loaded.size, uniqueIds.size)
@@ -35,7 +35,7 @@ class BundledCatalogAssetLoaderTest {
         )
         assertTrue(
             "Untested directory entries must not be falsely flagged verified",
-            loaded.all { !it.streamVerified && it.healthStatus == "unknown" }
+            loaded.all { !it.streamVerified && it.healthStatus == "unknown" && it.isLivePlayable }
         )
 
         val movieMatches = loaded.count { ch ->
@@ -64,15 +64,15 @@ class BundledCatalogAssetLoaderTest {
         }
         val sportsMatches = loaded.count { it.category == "Sports TV" }
 
-        assertTrue("Expected >= 600 Movie matches, got $movieMatches", movieMatches >= 600)
-        assertTrue("Expected >= 300 strict Drama/Series matches, got $strictSeriesMatches", strictSeriesMatches >= 300)
-        assertTrue("Expected >= 450 Cartoon/Kids matches, got $cartoonMatches", cartoonMatches >= 450)
-        assertTrue("Expected >= 400 Sports TV channels, got $sportsMatches", sportsMatches >= 400)
+        assertTrue("Expected >= 500 Movie matches, got $movieMatches", movieMatches >= 500)
+        assertTrue("Expected >= 250 strict Drama/Series matches, got $strictSeriesMatches", strictSeriesMatches >= 250)
+        assertTrue("Expected >= 400 Cartoon/Kids matches, got $cartoonMatches", cartoonMatches >= 400)
+        assertTrue("Expected >= 340 Sports TV channels, got $sportsMatches", sportsMatches >= 340)
 
         val merged = BundledCatalogAssetLoader.mergePreferringExisting(CatalogSeeder.starterAllDirectoryChannels, loaded)
-        assertTrue("Merged catalog should exceed 10,000 channels, got ${merged.size}", merged.size >= 10_000)
-        val btv = merged.firstOrNull { it.id == "iptv_BTVNational_bd" }
-        assertTrue("Curated verified BD baseline must be preserved", btv != null)
+        assertTrue("Merged catalog should exceed 9,000 live channels, got ${merged.size}", merged.size >= 9_000)
+        val somoy = merged.firstOrNull { it.id == "iptv_SomoyNewsTV_bd" }
+        assertTrue("Curated verified BD baseline must be preserved", somoy != null && somoy.isLivePlayable)
 
         val capped = BundledCatalogAssetLoader.prioritizeForCap(loaded, 4500)
         assertEquals(4500, capped.size)

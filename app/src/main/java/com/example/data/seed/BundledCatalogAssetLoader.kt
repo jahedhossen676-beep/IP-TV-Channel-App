@@ -65,7 +65,7 @@ object BundledCatalogAssetLoader {
         cachedExpansionChannels ?: synchronized(this) {
             cachedExpansionChannels ?: runCatching {
                 openAssetStream(context, EXPANSION_ASSET_FILE_NAME)?.use { stream ->
-                    parseGzipTsv(stream, allowMetadataOnly = true)
+                    parseGzipTsv(stream, allowMetadataOnly = false)
                 } ?: emptyList()
             }.onFailure { err ->
                 Log.w(TAG, "Unable to read expansion asset $EXPANSION_ASSET_FILE_NAME", err)
@@ -94,7 +94,7 @@ object BundledCatalogAssetLoader {
 
     /**
      * Computes exact dashboard stats directly from an in-memory channel list in ~20ms
-     * so cold-start UI immediately shows 30,351 Total / 10,429 Playable / BD counts
+     * so cold-start UI immediately shows live Total / Playable / BD counts
      * without waiting for Room SQLite insertion.
      */
     fun computeStatsFromList(channels: List<Channel>): com.example.data.local.LocalCatalogStats {

@@ -506,10 +506,13 @@ fun HomeScreen(
             val totalCardSub = when {
                 isLoadingChannels && effectiveTotalChannels == 0L -> "Syncing..."
                 isCatalogSeeding && effectiveTotalChannels > 0L -> "$effectivePlayableCount Playable • Indexing DB..."
-                isCatalogSeeding -> "Syncing full catalog..."
+                isCatalogSeeding -> "Syncing live catalog..."
+                dbSeededStats != null && dbSeededStats.metadataOnlyChannels == 0L && dbSeededStats.totalUnavailableAndOffline == 0L ->
+                    "${dbSeededStats.availablePlayableChannels} Live Playable"
                 dbSeededStats != null -> "${dbSeededStats.availablePlayableChannels} Playable • ${dbSeededStats.metadataOnlyChannels} Dir • ${dbSeededStats.totalUnavailableAndOffline} Off"
+                effectiveTotalChannels > allChannels.size.toLong() && pendingTotal == 0 -> "$effectivePlayableCount Live Playable"
                 effectiveTotalChannels > allChannels.size.toLong() -> "$effectivePlayableCount Playable • $pendingTotal Dir"
-                else -> "$pendingTotal Directory"
+                else -> "$effectivePlayableCount Live Playable"
             }
             val liveCardValue = if (isLoadingChannels && effectivePlayableCount == 0L) "..." else "$effectivePlayableCount"
             val liveCardSub = when {

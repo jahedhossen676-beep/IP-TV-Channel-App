@@ -28,7 +28,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Email
 import androidx.compose.material.icons.filled.PersonAdd
-import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -39,6 +38,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,9 +59,11 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import com.example.data.repository.attemptAutoSignIn
+import com.example.data.repository.isGoogleWebOAuthInFlight
 import com.example.data.repository.onGoogleSignInClicked
 import com.example.data.repository.onGoogleWebSignInClicked
 import com.example.ui.components.IpTvBrandLogo
@@ -73,9 +75,11 @@ import com.example.ui.theme.ElectricBlueGlow
 import com.example.ui.theme.MutedSlate
 import com.example.ui.theme.ObsidianBlack
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.auth
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 
 @Composable
@@ -138,11 +142,9 @@ fun AuthScreen(
                 onAuthCancelled = {
                     isLoading = false
                 },
+                fallbackToWebOAuth = true,
                 onFallbackInfo = { note ->
                     infoBannerMessage = note
-                },
-                onPreviewNoAccounts = {
-                    isLoading = false
                 }
             )
         }
@@ -167,6 +169,41 @@ fun AuthScreen(
             },
             scope = scope
         )
+    }
+
+    DisposableEffect(lifecycleOwner, enableAutoSignIn, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (!enableAutoSignIn || event != Lifecycle.Event.ON_RESUME) return@LifecycleEventObserver
+            if (runCatching { FirebaseApp.getApps(context).isNotEmpty() }.getOrDefault(false)) {
+                if (runCatching { Firebase.auth.currentUser }.getOrNull() != null) {
+                    isLoading = false
+                    onAuthSuccess()
+                    return@LifecycleEventObserver
+                }
+                if (isGoogleWebOAuthInFlight()) {
+                    return@LifecycleEventObserver
+                }
+                val pending = runCatching { Firebase.auth.pendingAuthResult }.getOrNull()
+                if (pending != null) {
+                    isLoading = true
+                    scope.launch {
+                        runCatching { pending.await() }
+                            .onSuccess { res ->
+                                isLoading = false
+                                if (res.user != null) {
+                                    onAuthSuccess()
+                                }
+                            }
+                            .onFailure { err ->
+                                isLoading = false
+                                errorMessage = AuthErrorMapper.mapErrorMessage(null, err.localizedMessage)
+                            }
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     LaunchedEffect(enableAutoSignIn) {
@@ -275,30 +312,12 @@ fun AuthScreen(
                                 infoBannerMessage = null
                                 authMode = AuthMode.EMAIL_SIGN_IN
                             },
-                            onContinueWithPhone = {
-                                errorMessage = null
-                                infoBannerMessage = null
-                                authMode = AuthMode.PHONE_SIGN_IN
-                            },
                             onCreateNewAccount = {
                                 errorMessage = null
                                 infoBannerMessage = null
                                 authMode = AuthMode.CREATE_ACCOUNT
                             },
                             onOpenDiagnostics = { showDiagnosticsDialog = true }
-                        )
-
-                        AuthMode.PHONE_SIGN_IN -> PhoneOtpSignInContent(
-                            isGlobalLoading = isLoading,
-                            onBack = {
-                                errorMessage = null
-                                authMode = AuthMode.WELCOME
-                            },
-                            onAuthSuccess = {
-                                isLoading = false
-                                onAuthSuccess()
-                            },
-                            onContinueWithGoogle = triggerGoogleSignIn
                         )
 
                         AuthMode.EMAIL_SIGN_IN -> EmailSignInContent(
@@ -310,6 +329,11 @@ fun AuthScreen(
                             },
                             onContinueWithGoogle = triggerGoogleSignIn,
                             onContinueWithGoogleHint = { hint -> triggerGoogleWebSignIn(hint) },
+                            onAuthSuccess = {
+                                isLoading = false
+                                onAuthSuccess()
+                            },
+                            onSetLoading = { loading -> isLoading = loading },
                             onNavigateCreateAccount = {
                                 errorMessage = null
                                 authMode = AuthMode.CREATE_ACCOUNT
@@ -325,6 +349,11 @@ fun AuthScreen(
                             },
                             onContinueWithGoogle = triggerGoogleSignIn,
                             onContinueWithGoogleHint = { hint -> triggerGoogleWebSignIn(hint) },
+                            onAuthSuccess = {
+                                isLoading = false
+                                onAuthSuccess()
+                            },
+                            onSetLoading = { loading -> isLoading = loading },
                             onNavigateEmailSignIn = {
                                 errorMessage = null
                                 authMode = AuthMode.EMAIL_SIGN_IN
@@ -351,7 +380,6 @@ private fun WelcomeAuthContent(
     infoBannerMessage: String?,
     onContinueWithGoogle: () -> Unit,
     onContinueWithEmail: () -> Unit,
-    onContinueWithPhone: () -> Unit,
     onCreateNewAccount: () -> Unit,
     onOpenDiagnostics: () -> Unit
 ) {
@@ -461,31 +489,6 @@ private fun WelcomeAuthContent(
                         text = stringResource(R.string.auth_continue_with_email),
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = onContinueWithPhone,
-                    enabled = !isLoading,
-                    shape = RoundedCornerShape(14.dp),
-                    border = BorderStroke(1.dp, ElectricBlueBright.copy(alpha = 0.55f)),
-                    colors = ButtonDefaults.outlinedButtonColors(contentColor = CrispWhite),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .testTag("continue_with_phone_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PhoneAndroid,
-                        contentDescription = null,
-                        tint = ElectricBlueBright,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.size(8.dp))
-                    Text(
-                        text = stringResource(R.string.auth_continue_with_phone),
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.SemiBold
                     )
                 }
 

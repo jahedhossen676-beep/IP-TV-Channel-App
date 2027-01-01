@@ -149,8 +149,8 @@ object AppUpdateNotifier {
         val sizeText = if (fileSizeBytes > 0L) " (${formatMb(fileSizeBytes)})" else ""
         val notification = NotificationCompat.Builder(context, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_system_update_notify)
-            .setContentTitle("Update Ready • $versionLabel$sizeText")
-            .setContentText("Tap to install update")
+            .setContentTitle("${context.getString(R.string.update_ready_title)} • $versionLabel$sizeText")
+            .setContentText(context.getString(R.string.update_ready_tap_hint))
             .setAutoCancel(true)
             .setOnlyAlertOnce(true)
             .setSilent(!notificationPrefs.soundEnabled && !isMandatorySecurityOrForced)

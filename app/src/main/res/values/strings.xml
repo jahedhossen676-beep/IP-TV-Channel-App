@@ -20,18 +20,6 @@
     <string name="auth_welcome_subtitle">Sign in to continue watching your favorite channels.</string>
     <string name="auth_continue_with_google">Continue with Google</string>
     <string name="auth_continue_with_email">Continue with Email</string>
-    <string name="auth_continue_with_phone">Continue with Phone (Optional OTP)</string>
-    <string name="auth_phone_signin_title">Sign In with Phone (Optional)</string>
-    <string name="auth_phone_signin_subtitle">Use a Firebase Test Phone Number for free testing, or request a real SMS OTP.</string>
-    <string name="auth_send_otp_button">Send OTP Code</string>
-    <string name="auth_verify_otp_button">Verify &amp; Sign In</string>
-    <string name="auth_sms_cost_notice_title">SMS Cost Notice &amp; Free Testing</string>
-    <string name="auth_sms_cost_notice_body">Real SMS OTP messages may incur Firebase SMS charges depending on your Firebase plan and quota. For zero cost, use Google Sign-In, Email Login, or add a Test Phone Number in Firebase Console (Authentication → Phone → Phone numbers for testing).</string>
-    <string name="auth_sms_confirm_title">Confirm OTP Request</string>
-    <string name="auth_sms_confirm_body">You are about to request a verification code for %1$s.\n\n• If this is a real mobile number, sending an SMS may incur Firebase SMS charges or consume your daily SMS quota.\n• If this is a Firebase Console Test Phone Number, no real SMS is sent and no SMS fee applies.\n\nNo paid billing is enabled automatically by this app.</string>
-    <string name="auth_sms_confirm_send">Continue &amp; Send</string>
-    <string name="auth_sms_confirm_use_google">Use Free Google Sign-In</string>
-    <string name="auth_sms_confirm_cancel">Cancel</string>
     <string name="auth_create_new_account">Create New Account</string>
     <string name="auth_create_account_title">Create Account</string>
     <string name="auth_create_account_subtitle">Join IP TV Channel to sync favorites and watch history.</string>
@@ -44,7 +32,6 @@
     <string name="auth_password_label">Password</string>
     <string name="auth_confirm_password_label">Confirm Password</string>
     <string name="auth_console_email_password_note">Gmail accounts open Google\'s official sign-in screen directly. Standalone Email/Password accounts require enabling the Email/Password provider in Firebase Console.</string>
-    <string name="auth_browse_guest">Browse Live TV Now (No Gmail Needed)</string>
     <string name="profile_account_details">Account Details</string>
     <string name="profile_account_type">Account Type</string>
     <string name="profile_sign_in_provider">Sign-in Provider</string>
@@ -56,9 +43,7 @@
     <string name="app_lock_use_fingerprint">Unlock with Fingerprint</string>
     <string name="update_channel_name">App Updates</string>
     <string name="update_channel_description">App update download progress and availability alerts</string>
-    <string name="update_checking_title">Checking for Updates…</string>
     <string name="update_downloading_title">Downloading App Update</string>
-    <string name="update_verifying_title">Preparing App Update…</string>
     <string name="update_ready_title">Update Ready to Install</string>
     <string name="update_ready_tap_hint">Tap to open Android installer safely</string>
     <string name="firebase_default_web_client_id" translatable="false">661379237116-cjjb5tu28truor0d5dvietdoaomh42vf.apps.googleusercontent.com</string>

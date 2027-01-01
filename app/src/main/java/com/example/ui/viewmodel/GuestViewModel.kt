@@ -209,7 +209,14 @@ class GuestViewModel(
                     _rawChannelsState.value = UiState.Success(merged)
                     explorerController.notifyBaselineUpdated()
                 }
-                val needsInitialSeed = (initialStats?.totalChannels ?: 0L) < FULL_CATALOG_SEED_THRESHOLD
+                val needsInitialSeed = initialStats == null ||
+                    initialStats.totalChannels < FULL_CATALOG_SEED_THRESHOLD ||
+                    initialStats.metadataOnlyChannels > 0L ||
+                    initialStats.brokenUnavailableChannels > 0L ||
+                    initialStats.authRequiredChannels > 0L ||
+                    initialStats.invalidUrlChannels > 0L ||
+                    (initialStats.totalChannels - initialStats.availablePlayableChannels) > 0L ||
+                    initialStats.totalChannels > 15_000L
                 if (fullCatalogLoader != null && (needsInitialSeed || quickSlice.size < 1_000)) {
                     val fullPreload = runCatching { fullCatalogLoader.invoke() }.getOrDefault(emptyList())
                     if (fullPreload.isNotEmpty()) {
@@ -362,7 +369,7 @@ class GuestViewModel(
             val result = try {
                 syncService.fetchFromPublicDirectory(
                     countryCodeFilter = null,
-                    includePendingDirectory = true,
+                    includePendingDirectory = false,
                     maxPerCountry = 60,
                     maxTotalChannels = if (isColdStart) memoryBudget.guestMaxRemoteChannels else maxOf(memoryBudget.guestMaxRemoteChannels, 5000),
                     priorityCountries = GlobalChannelSyncService.PRIORITY_COUNTRIES,
@@ -372,7 +379,7 @@ class GuestViewModel(
                 _isSyncingCatalog.value = false
             }
             if (result.isSuccess) {
-                val remote = result.getOrDefault(emptyList())
+                val remote = result.getOrDefault(emptyList()).filter { it.isLivePlayable }
                 if (remote.isNotEmpty()) {
                     val localRepo = localCatalogRepository
                     if (localRepo != null) {
@@ -405,7 +412,7 @@ class GuestViewModel(
                         }
                         preferences.saveAutoSyncTelemetry(
                             AutoSyncTelemetry(
-                                source = "Room SQLite 30K+ + iptv-org Public API",
+                                source = "Room SQLite + iptv-org Public API",
                                 lastSyncTimeMs = System.currentTimeMillis(),
                                 newlyAdded = report.imported,
                                 updated = starterHealth.size,
@@ -669,7 +676,7 @@ class GuestViewModel(
     companion object {
         const val AUTO_SYNC_COOLDOWN_MS = 12L * 60L * 60L * 1000L
         const val STARTUP_SLICE_LIMIT = 2500
-        const val FULL_CATALOG_SEED_THRESHOLD = 30_000L
+        const val FULL_CATALOG_SEED_THRESHOLD = 8_500L
 
         fun mergeUniqueChannels(base: List<Channel>, remote: List<Channel>): List<Channel> {
             val byId = LinkedHashMap<String, Channel>(base.size + remote.size)

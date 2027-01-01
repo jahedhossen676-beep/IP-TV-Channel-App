@@ -920,7 +920,7 @@ class AdminViewModel(
         }
     }
 
-    fun syncCountryFromPublicDirectory(countryCode: String, includePending: Boolean = true) {
+    fun syncCountryFromPublicDirectory(countryCode: String, includePending: Boolean = false) {
         viewModelScope.launch {
             _isBusy.value = true
             val normalizedCode = GlobalChannelSyncService.normalizeCountryCode(countryCode)
@@ -934,9 +934,9 @@ class AdminViewModel(
             }
 
             if (fetchResult.isSuccess) {
-                val discovered = fetchResult.getOrDefault(emptyList())
+                val discovered = fetchResult.getOrDefault(emptyList()).filter { it.isLivePlayable }
                 if (discovered.isEmpty()) {
-                    _feedback.value = "No public directory entries found for $normalizedCode."
+                    _feedback.value = "No live playable public entries found for $normalizedCode."
                 } else {
                     val localReport = localCatalogRepository?.let { localRepo ->
                         runCatching { localRepo.createBackupSnapshot("Before $normalizedCode sync") }
@@ -995,22 +995,22 @@ class AdminViewModel(
         }
     }
 
-    fun syncGlobalAllCountries(maxPerCountry: Int = 1000, maxTotalChannels: Int = 30_000) {
+    fun syncGlobalAllCountries(maxPerCountry: Int = 1000, maxTotalChannels: Int = 15_000) {
         viewModelScope.launch {
             _isBusy.value = true
             localCatalogRepository?.let { localRepo ->
-                if (runCatching { localRepo.countAll() }.getOrDefault(0L) < 30_000L && localSeedRunner != null) {
-                    _syncProgress.value = SyncProgress("Seeding bundled 30,000+ offline catalog to Room SQLite...")
+                if (runCatching { localRepo.countAll() }.getOrDefault(0L) < LocalChannelCatalogRepository.PLAYABLE_CATALOG_SEED_THRESHOLD && localSeedRunner != null) {
+                    _syncProgress.value = SyncProgress("Syncing clean live bundled catalog to Room SQLite...")
                     runCatching { localSeedRunner.invoke() }
                     refreshAdminRoomViews()
                 }
             }
-            _syncProgress.value = SyncProgress("Scanning full global TV directory (up to $maxTotalChannels)...")
+            _syncProgress.value = SyncProgress("Scanning live global TV streams (up to $maxTotalChannels)...")
             val fetchResult = syncService.fetchFromPublicDirectory(
                 countryCodeFilter = null,
-                includePendingDirectory = true,
-                includeAllUnverified = maxTotalChannels >= 20_000,
-                maxPerCountry = if (maxTotalChannels >= 20_000) maxOf(maxPerCountry, 1000) else maxPerCountry,
+                includePendingDirectory = false,
+                includeAllUnverified = false,
+                maxPerCountry = maxPerCountry,
                 maxTotalChannels = maxTotalChannels,
                 priorityCountries = GlobalChannelSyncService.PRIORITY_COUNTRIES,
                 maxPerPriorityCountry = maxOf(500, maxPerCountry)
@@ -1019,7 +1019,7 @@ class AdminViewModel(
             }
 
             if (fetchResult.isSuccess) {
-                val discovered = fetchResult.getOrDefault(emptyList())
+                val discovered = fetchResult.getOrDefault(emptyList()).filter { it.isLivePlayable }
                 val countriesCovered = discovered.map { it.countryCode }.distinct().size
                 val localReport = localCatalogRepository?.let { localRepo ->
                     _syncProgress.value = SyncProgress("Backing up & saving ${discovered.size} channels to Room SQLite...", discovered.size)
@@ -1123,11 +1123,12 @@ class AdminViewModel(
             }
 
             val result = fetchResult.getOrThrow()
+            val liveOnlyChannels = result.channels.filter { it.isLivePlayable }
             val localReport = localCatalogRepository?.let { localRepo ->
-                runCatching { localRepo.createBackupSnapshot("Before Full Metadata Sync (${result.channels.size})") }
+                runCatching { localRepo.createBackupSnapshot("Before Live Catalog Sync (${liveOnlyChannels.size})") }
                 runCatching {
                     localRepo.upsertChannelsLosslessly(
-                        incoming = result.channels,
+                        incoming = liveOnlyChannels,
                         skipDuplicates = true,
                         preserveExistingRecords = true
                     )
@@ -1135,26 +1136,26 @@ class AdminViewModel(
             }
             if (localReport != null) refreshAdminRoomViews()
 
-            pendingSyncQueue = result.channels
+            pendingSyncQueue = liveOnlyChannels
             pendingSyncOffset = 0
             if (FirestoreQuotaGuard.isPaused()) {
                 _fullMetadataSyncState.value = FullMetadataSyncState(
                     status = FullMetadataSyncStatus.PAUSED,
-                    totalDiscovered = result.channels.size,
+                    totalDiscovered = liveOnlyChannels.size,
                     totalImported = localReport?.imported ?: 0,
                     newChannelsAdded = localReport?.imported ?: 0,
                     existingChannelsSkipped = localReport?.skippedExisting ?: 0,
                     duplicateRecords = (localReport?.skippedDuplicates ?: 0) + result.duplicateSkipped,
                     invalidRecords = result.invalidOrClosedSkipped,
-                    remainingRecords = result.channels.size,
+                    remainingRecords = liveOnlyChannels.size,
                     progressPercent = 0,
                     countriesCovered = result.countriesCovered,
-                    bangladeshDiscovered = result.bangladeshCount,
-                    indiaDiscovered = result.indiaCount,
-                    metadataOnlyCount = result.metadataOnlyCount,
-                    pendingStreamCount = result.pendingStreamCount,
-                    hasPendingResume = result.channels.isNotEmpty(),
-                    statusMessage = "Saved offline to Room SQLite (${localReport?.summaryMessage ?: "${result.channels.size} rows"}). Cloud Firestore sync paused due to daily quota — tap Resume after quota resets."
+                    bangladeshDiscovered = liveOnlyChannels.count { it.countryCode.equals("BD", ignoreCase = true) },
+                    indiaDiscovered = liveOnlyChannels.count { it.countryCode.equals("IN", ignoreCase = true) },
+                    metadataOnlyCount = 0,
+                    pendingStreamCount = liveOnlyChannels.size,
+                    hasPendingResume = liveOnlyChannels.isNotEmpty(),
+                    statusMessage = "Saved offline to Room SQLite (${localReport?.summaryMessage ?: "${liveOnlyChannels.size} live rows"}). Cloud Firestore sync paused due to daily quota — tap Resume after quota resets."
                 )
                 if (localReport != null) _lastImportReport.value = localReport
                 _feedback.value = "Room SQLite updated offline; cloud sync paused safely (daily quota reached)."
@@ -1165,17 +1166,17 @@ class AdminViewModel(
             }
             _fullMetadataSyncState.value = FullMetadataSyncState(
                 status = FullMetadataSyncStatus.SYNCING,
-                totalDiscovered = result.channels.size,
+                totalDiscovered = liveOnlyChannels.size,
                 duplicateRecords = result.duplicateSkipped,
                 invalidRecords = result.invalidOrClosedSkipped,
-                remainingRecords = result.channels.size,
+                remainingRecords = liveOnlyChannels.size,
                 progressPercent = 0,
                 countriesCovered = result.countriesCovered,
-                bangladeshDiscovered = result.bangladeshCount,
-                indiaDiscovered = result.indiaCount,
-                metadataOnlyCount = result.metadataOnlyCount,
-                pendingStreamCount = result.pendingStreamCount,
-                statusMessage = "Discovered ${result.channels.size} active records across ${result.countriesCovered} countries. Starting safe batch import..."
+                bangladeshDiscovered = liveOnlyChannels.count { it.countryCode.equals("BD", ignoreCase = true) },
+                indiaDiscovered = liveOnlyChannels.count { it.countryCode.equals("IN", ignoreCase = true) },
+                metadataOnlyCount = 0,
+                pendingStreamCount = liveOnlyChannels.size,
+                statusMessage = "Discovered ${liveOnlyChannels.size} live playable channels across ${result.countriesCovered} countries. Starting safe batch import..."
             )
             runPendingMetadataSyncBatches(isRetryPass = false)
         }

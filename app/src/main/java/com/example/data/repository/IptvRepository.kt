@@ -244,7 +244,7 @@ class IptvRepository(
         }
         if (!forceRefresh && cached != null && (now - cachedAt) < METRICS_CACHE_TTL_MS) {
             FirestoreQuotaGuard.recordCacheHit("catalog_metrics_cache")
-            return cached!!
+            return cached
         }
         if (FirestoreQuotaGuard.isPaused()) {
             FirestoreQuotaGuard.recordCacheHit("catalog_metrics_offline")

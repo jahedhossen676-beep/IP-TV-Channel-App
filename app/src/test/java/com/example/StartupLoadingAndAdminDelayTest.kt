@@ -171,7 +171,8 @@ class StartupLoadingAndAdminDelayTest {
                 "combinedTotal=${combined.size} combinedPlayable=$combinedPlayable"
         )
         assertTrue(starter.isNotEmpty())
-        assertTrue(combined.size >= 30_000)
-        assertTrue(combinedPlayable > starterPlayable)
+        assertTrue("Expected >= 9,000 combined live channels, got ${combined.size}", combined.size >= 9_000)
+        assertEquals(combined.size, combinedPlayable)
+        assertEquals(starter.size, starterPlayable)
     }
 }

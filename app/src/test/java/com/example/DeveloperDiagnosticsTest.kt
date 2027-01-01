@@ -137,7 +137,7 @@ class DeveloperDiagnosticsTest {
         assertTrue("Bundled catalog asset missing at ${asset.absolutePath}", asset.exists())
 
         val parsed = asset.inputStream().use { BundledCatalogAssetLoader.parseGzipTsv(it) }
-        assertTrue("Expected >= 10,400 bundled channels, got ${parsed.size}", parsed.size >= 10_400)
+        assertTrue("Expected >= 9,000 bundled channels, got ${parsed.size}", parsed.size >= 9_000)
         assertEquals("Duplicate IDs found in bundled asset", parsed.size, parsed.map { it.id }.toSet().size)
         assertTrue("Blank channel names found", parsed.none { it.name.isBlank() })
         assertTrue("Blank categories found", parsed.none { it.category.isBlank() })

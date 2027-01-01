@@ -1028,6 +1028,18 @@ fun YouTubeLivePlayerSection(
                                     },
                                     onApiFailed = {
                                         post {
+                                            if (!useChannelLiveFallback && hasValidChannelId) {
+                                                Log.w(
+                                                    "YouTubeLivePlayer",
+                                                    "YouTube IFrame API failed for ${channel.name} (${channel.id}); falling back to channel live_stream iframe $ytChannelId"
+                                                )
+                                                useChannelLiveFallback = true
+                                                activeVideoId = ""
+                                                activeError = null
+                                                isLoading = true
+                                                playbackMode = YouTubePlaybackMode.LOADING
+                                                return@post
+                                            }
                                             Log.w(
                                                 "YouTubeLivePlayer",
                                                 "YouTube IFrame API script failed to load for ${channel.name} (${channel.id})"
